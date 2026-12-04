@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `--no-config` global option to ignore the default config file and rely solely on CLI options and environment variables
+- `--json` output for `status` and `quota`
+- `--dry-run` option for `attachments --save` to preview selected attachments without writing files
+- Unit, TLS, and scripted IMAP `APPEND`/recovery test coverage, plus `SHA256SUMS.txt` release checksums
+
+### Changed
+
+- **CLI UX & exit codes:** Global connection options are grouped under `Connection Options` in `--help`; `--subject` omits `[default: ]`; `--folder`/`--trash-folder` help clarifies config-overridable defaults; `read --uid` conflicts with `--limit`; `mark` validates action flags at parse time; `--all-accounts` on unsupported commands, invalid `--since`/`--before`/`--larger`/`--smaller`, empty text filters, and invalid folder names are validated before config/network I/O and exit with code `2`
+- **JSON & text output:** Single-folder `count --json` with named accounts now includes `"folder"`; `read` text output shows `Account`, `Folder`, and `UID` context; duplicate headers and `To`/`Cc` values are handled consistently across `search` and `read`
+- **Config validation:** Reject top-level connection keys (`host`, `port`, `tls`, `user`) when `[[accounts]]` is configured, empty legacy `host`/`user`, and empty `pass_env`
+- **Packaging & CI:** Upgrade `url` and `lettre` dependencies, vendor OpenSSL for `x86_64-unknown-linux-gnu` release binaries, pin CI/release actions by commit SHA, and exclude non-crate files from packaging
+- **Docs & website:** Updated `README.md`, `skills/slashmail/SKILL.md`, and website examples/accessibility/contrast to match CLI flags, JSON schemas, shell completions (`powershell`, `elvish`), and `manpage`
+
+### Fixed
+
+- IMAP `APPEND` pre-literal handling for unsolicited untagged responses and `* BYE`, plus filtering unsolicited `FETCH` responses during `reply`, `attachments`, and draft UID recovery
+- `UID SORT` response parsing/fallback, calendar date validation (`days_in_month`) and negative-epoch arithmetic, vanished-UID backfill under `--limit`, `multipart/alternative` HTML fallback when `text/plain` is blank, `message/rfc822` and dispositionless attachment handling, UTF-8 mailbox command handling, and `delete`/`move --dry-run` destination/capability validation
+- Clear spinners via RAII drop guards on error paths
+
+### Security
+
+- Resolve DNS addresses before enforcing loopback-only plaintext IMAP in `connect_tcp`
+- Warn on Unix when an adjacent `.env` file is a symlink or group/world-readable (`mode & 0o077 != 0`), and name the missing password env var or `--yes`/`--dry-run` flags in non-TTY prompt errors
+- Fix Windows attachment deduplication case folding and harden `parse_list_response` / `ImapSession` mailbox name control-character validation
+
 ## [0.8.2] - 2026-11-05
 
 ### Added

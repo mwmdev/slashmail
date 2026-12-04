@@ -150,6 +150,17 @@ impl Config {
     }
 
     fn validate_accounts(&self) -> Result<()> {
+        if !self.accounts.is_empty()
+            && (self.host.is_some()
+                || self.port.is_some()
+                || self.tls.is_some()
+                || self.user.is_some())
+        {
+            anyhow::bail!(
+                "Top-level connection fields (host, port, tls, user) cannot be used with [[accounts]]; configure them inside each [[accounts]] entry"
+            );
+        }
+
         let mut names = HashSet::new();
         for account in &self.accounts {
             if account.name.is_empty() {
@@ -164,15 +175,25 @@ impl Config {
             if !names.insert(account.name.clone()) {
                 anyhow::bail!("Duplicate account name '{}'", account.name);
             }
-            if account.host.as_deref().unwrap_or("").is_empty() {
+            if account.host.as_deref().unwrap_or("").trim().is_empty() {
                 anyhow::bail!(
                     "Account '{}' is missing required field 'host'",
                     account.name
                 );
             }
-            if account.user.as_deref().unwrap_or("").is_empty() {
+            if account.user.as_deref().unwrap_or("").trim().is_empty() {
                 anyhow::bail!(
                     "Account '{}' is missing required field 'user'",
+                    account.name
+                );
+            }
+            if account
+                .pass_env
+                .as_deref()
+                .is_some_and(|env| env.trim().is_empty())
+            {
+                anyhow::bail!(
+                    "Account '{}' has empty 'pass_env'; omit it or set an environment variable name",
                     account.name
                 );
             }
@@ -261,6 +282,9 @@ impl Config {
             .clone()
             .or_else(|| self.host.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        if host.trim().is_empty() {
+            anyhow::bail!("IMAP host cannot be empty");
+        }
         let port = overrides
             .port
             .or(self.port)
@@ -272,6 +296,9 @@ impl Config {
             .ok_or_else(|| {
                 anyhow::anyhow!("IMAP username required (use -u/--user or SLASHMAIL_USER env)")
             })?;
+        if user.trim().is_empty() {
+            anyhow::bail!("IMAP username cannot be empty (use -u/--user or SLASHMAIL_USER env)");
+        }
 
         Ok(ResolvedAccount {
             name: None,
@@ -678,5 +705,55 @@ mod tests {
             "#,
         );
         assert!(account.is_err());
+    }
+
+    #[test]
+    fn top_level_connection_fields_cannot_coexist_with_accounts() {
+        for field in [
+            "host = \"imap.example.com\"",
+            "port = 993",
+            "tls = true",
+            "user = \"alice@example.com\"",
+        ] {
+            let toml = format!(
+                "{field}\n\n[[accounts]]\nname = \"work\"\nhost = \"imap.work.test\"\nuser = \"alice@work.test\"\n"
+            );
+            let config: Config = toml::from_str(&toml).unwrap();
+            let err = config
+                .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Top-level connection fields"),
+                "{field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_legacy_host_user_and_empty_pass_env_are_rejected() {
+        let empty_host: Config = toml::from_str("host = \"\"\nuser = \"alice\"").unwrap();
+        assert!(empty_host
+            .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+            .is_err());
+
+        let empty_user: Config = toml::from_str("user = \"   \"").unwrap();
+        assert!(empty_user
+            .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+            .is_err());
+
+        let empty_pass_env: Config = toml::from_str(
+            r#"
+                [[accounts]]
+                name = "work"
+                host = "imap.work.test"
+                user = "alice@work.test"
+                pass_env = ""
+            "#,
+        )
+        .unwrap();
+        let err = empty_pass_env
+            .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("pass_env"));
     }
 }

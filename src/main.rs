@@ -13,16 +13,30 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroize;
 
-fn spinner(msg: &str) -> ProgressBar {
-    let pb = ProgressBar::new_spinner();
-    pb.set_style(
-        ProgressStyle::default_spinner()
-            .template("{spinner:.cyan} {msg}")
-            .unwrap(),
-    );
-    pb.set_message(msg.to_string());
-    pb.enable_steady_tick(Duration::from_millis(80));
-    pb
+struct SpinnerGuard(ProgressBar);
+
+impl SpinnerGuard {
+    fn new(msg: &str) -> Self {
+        let pb = ProgressBar::new_spinner();
+        pb.set_style(
+            ProgressStyle::default_spinner()
+                .template("{spinner:.cyan} {msg}")
+                .unwrap(),
+        );
+        pb.set_message(msg.to_string());
+        pb.enable_steady_tick(Duration::from_millis(80));
+        Self(pb)
+    }
+
+    fn finish_and_clear(self) {
+        // Drop clears the spinner.
+    }
+}
+
+impl Drop for SpinnerGuard {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+    }
 }
 
 #[derive(Parser)]
@@ -33,31 +47,61 @@ fn spinner(msg: &str) -> ProgressBar {
 )]
 struct Cli {
     /// IMAP host [default: 127.0.0.1]
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Connection Options")]
     host: Option<String>,
 
     /// IMAP port [default: 1143 plain, 993 TLS]
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Connection Options")]
     port: Option<u16>,
 
     /// Use TLS (required for remote IMAP servers)
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "Connection Options")]
     tls: bool,
 
     /// IMAP username
-    #[arg(short, long, env = "SLASHMAIL_USER", global = true)]
+    #[arg(
+        short,
+        long,
+        env = "SLASHMAIL_USER",
+        global = true,
+        help_heading = "Connection Options"
+    )]
     user: Option<String>,
 
     /// Path to config file
-    #[arg(long, global = true)]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "no_config",
+        help_heading = "Connection Options"
+    )]
     config: Option<PathBuf>,
 
+    /// Ignore the default config file
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "config",
+        help_heading = "Connection Options"
+    )]
+    no_config: bool,
+
     /// Named account from config to use
-    #[arg(long, global = true, conflicts_with = "all_accounts")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "all_accounts",
+        help_heading = "Connection Options"
+    )]
     account: Option<String>,
 
     /// Query all configured accounts (read-only commands only)
-    #[arg(long, global = true, conflicts_with = "account")]
+    #[arg(
+        long,
+        global = true,
+        conflicts_with = "account",
+        help_heading = "Connection Options"
+    )]
     all_accounts: bool,
 
     #[command(subcommand)]
@@ -87,9 +131,9 @@ enum Commands {
     /// Count matching messages (no header or body fetch)
     Count(CountArgs),
     /// Show mailbox quota usage
-    Quota,
+    Quota(QuotaArgs),
     /// Show per-folder message statistics
-    Status,
+    Status(StatusArgs),
     /// Generate shell completions
     Completions {
         /// Shell to generate for (bash, zsh, fish, powershell, elvish)
@@ -116,7 +160,7 @@ struct DraftArgs {
     bcc: Vec<String>,
 
     /// Draft subject
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     subject: String,
 
     /// Treat stdin as an HTML body (overrides draft_format)
@@ -146,7 +190,7 @@ struct ReplyArgs {
     #[arg(value_parser = clap::value_parser!(u32).range(1..))]
     uid: u32,
 
-    /// Folder containing the source message
+    /// Folder containing the source message [default: configured default_folder, or INBOX]
     #[arg(short, long)]
     folder: Option<String>,
 
@@ -181,7 +225,7 @@ struct AttachmentsArgs {
     #[arg(value_parser = clap::value_parser!(u32).range(1..))]
     uid: u32,
 
-    /// Folder containing the source message
+    /// Folder containing the source message [default: configured default_folder, or INBOX]
     #[arg(short, long)]
     folder: Option<String>,
 
@@ -204,11 +248,15 @@ struct AttachmentsArgs {
     /// Replace existing regular files or symlinks
     #[arg(long, requires = "save")]
     force: bool,
+
+    /// Show what would be saved without writing files
+    #[arg(long, requires = "save", conflicts_with = "json")]
+    dry_run: bool,
 }
 
 #[derive(Parser)]
 struct FilterArgs {
-    /// Folder to search [default: INBOX]
+    /// Folder to search [default: configured default_folder, or INBOX]
     #[arg(short, long, conflicts_with = "all_folders")]
     folder: Option<String>,
 
@@ -305,7 +353,7 @@ struct ReadArgs {
     limit: Option<usize>,
 
     /// Read the message with this UID in the selected folder
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "all_folders")]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["all_folders", "limit"])]
     uid: Option<u32>,
 
     /// Output as JSON
@@ -318,7 +366,7 @@ struct DeleteArgs {
     #[command(flatten)]
     filter: FilterArgs,
 
-    /// Destination trash folder [default: Trash]
+    /// Destination trash folder [default: configured trash_folder, or Trash]
     #[arg(long)]
     trash_folder: Option<String>,
 
@@ -380,24 +428,30 @@ struct ExportArgs {
 }
 
 #[derive(Parser)]
+#[command(group(
+    clap::ArgGroup::new("mark_action")
+        .required(true)
+        .multiple(true)
+        .args(["read", "unread", "set_flagged", "clear_flagged"])
+))]
 struct MarkArgs {
     #[command(flatten)]
     filter: FilterArgs,
 
     /// Mark as read (\Seen)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "unread")]
     read: bool,
 
     /// Mark as unread (remove \Seen)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "read")]
     unread: bool,
 
     /// Set \Flagged
-    #[arg(long)]
+    #[arg(long, conflicts_with = "clear_flagged")]
     set_flagged: bool,
 
     /// Remove \Flagged
-    #[arg(long)]
+    #[arg(long, conflicts_with = "set_flagged")]
     clear_flagged: bool,
 
     /// Limit number of messages to act on
@@ -418,6 +472,20 @@ struct CountArgs {
     #[command(flatten)]
     filter: FilterArgs,
 
+    /// Output as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Parser)]
+struct QuotaArgs {
+    /// Output as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Parser)]
+struct StatusArgs {
     /// Output as JSON
     #[arg(long)]
     json: bool,
@@ -454,6 +522,30 @@ impl FilterArgs {
     }
 }
 
+#[cfg(unix)]
+fn dotenv_security_warning(dotenv_path: &Path) -> Result<Option<String>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let metadata = std::fs::symlink_metadata(dotenv_path).with_context(|| {
+        format!(
+            "Failed to inspect environment file: {}",
+            dotenv_path.display()
+        )
+    })?;
+    let safe_path = display::sanitize_terminal_field(&dotenv_path.display().to_string());
+    if metadata.file_type().is_symlink() {
+        return Ok(Some(format!(
+            "Warning: environment file '{safe_path}' is a symlink; use a regular file with `chmod 600`"
+        )));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Ok(Some(format!(
+            "Warning: environment file '{safe_path}' is accessible by group or others; run `chmod 600 {safe_path}`"
+        )));
+    }
+    Ok(None)
+}
+
 fn load_config_dotenv(config_path: &Path) -> Result<()> {
     let dotenv_path = config_path
         .parent()
@@ -467,8 +559,28 @@ fn load_config_dotenv(config_path: &Path) -> Result<()> {
     })? {
         return Ok(());
     }
+    #[cfg(unix)]
+    if let Some(warning) = dotenv_security_warning(&dotenv_path)? {
+        eprintln!("{warning}");
+    }
     dotenvy::from_path(&dotenv_path)
         .with_context(|| format!("Failed to load environment file: {}", dotenv_path.display()))
+}
+
+fn missing_password_prompt_context(account: &config::ResolvedAccount) -> String {
+    match account
+        .pass_env
+        .as_deref()
+        .or_else(|| account.name.is_none().then_some("SLASHMAIL_PASS"))
+    {
+        Some(var) => format!(
+            "Password prompt failed (set {var} in the environment or adjacent .env for non-interactive use)"
+        ),
+        None => format!(
+            "Password prompt failed (configure pass_env on account '{}' for non-interactive use)",
+            display::sanitize_terminal_field(account.label())
+        ),
+    }
 }
 
 fn get_password_for_account(account: &config::ResolvedAccount) -> Result<String> {
@@ -494,7 +606,7 @@ fn get_password_for_account(account: &config::ResolvedAccount) -> Result<String>
     inquire::Password::new(&prompt)
         .without_confirmation()
         .prompt()
-        .context("Password prompt failed")
+        .with_context(|| missing_password_prompt_context(account))
 }
 
 struct DraftCredential(String);
@@ -924,18 +1036,18 @@ fn cmd_attachments(
     default_folder: &str,
 ) -> Result<()> {
     let folder = args.folder.as_deref().unwrap_or(default_folder);
-    let sp = spinner(&format!("Inspecting attachments for UID {}...", args.uid));
-    let inspected = fetch_source_message(session, folder, args.uid).and_then(|(shown, raw)| {
-        attachment::attachments_from_message(&raw, if args.save { &args.part } else { &[] })
-            .with_context(|| {
-                format!(
-                    "Failed to inspect attachments for UID {} in '{}'",
-                    args.uid, shown
-                )
-            })
-    });
+    let sp = SpinnerGuard::new(&format!("Inspecting attachments for UID {}...", args.uid));
+    let attachments =
+        fetch_source_message(session, folder, args.uid).and_then(|(shown, raw)| {
+            attachment::attachments_from_message(&raw, if args.save { &args.part } else { &[] })
+                .with_context(|| {
+                    format!(
+                        "Failed to inspect attachments for UID {} in '{}'",
+                        args.uid, shown
+                    )
+                })
+        })?;
     sp.finish_and_clear();
-    let attachments = inspected?;
 
     if !args.save {
         if args.json {
@@ -957,6 +1069,26 @@ fn cmd_attachments(
         .output_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
+
+    if args.dry_run {
+        if let Some(table) = attachment::render_attachment_table(&attachments) {
+            println!("{table}");
+        }
+        let safe_dir = display::sanitize_terminal_field(&output_dir.display().to_string());
+        if args.force {
+            println!(
+                "Dry run: would save {} attachment(s) to {safe_dir} (replacing existing files/symlinks).",
+                attachments.len()
+            );
+        } else {
+            println!(
+                "Dry run: would save {} attachment(s) to {safe_dir}.",
+                attachments.len()
+            );
+        }
+        return Ok(());
+    }
+
     let saved = attachment::save_attachments(&attachments, &args.part, &output_dir, args.force)?;
     for receipt in &saved {
         println!("{}", attachment::render_saved_receipt(receipt));
@@ -972,7 +1104,7 @@ where
         .with_context(|| format!("Account '{}'", safe_label(account)))?;
     let mut pass = get_password_for_account(account)?;
 
-    let sp = spinner(&format!("Connecting to {}...", safe_label(account)));
+    let sp = SpinnerGuard::new(&format!("Connecting to {}...", safe_label(account)));
     let session_result = connection::connect(
         &account.host,
         account.port,
@@ -1020,12 +1152,12 @@ fn search_accounts(
 
     for account in accounts {
         let mut messages = with_account_session(account, |session| {
-            let sp = spinner(&format!("Searching {}...", safe_label(account)));
+            let sp = SpinnerGuard::new(&format!("Searching {}...", safe_label(account)));
             let mut criteria = filter.to_criteria(limit, &account.default_folder);
             criteria.client_order = accounts.len() > 1;
-            let result = search::search(session, &mut criteria);
+            let messages = search::search(session, &mut criteria)?;
             sp.finish_and_clear();
-            result
+            Ok(messages)
         })?;
         tag_messages(&mut messages, account);
         all_messages.extend(messages);
@@ -1041,7 +1173,7 @@ fn search_accounts(
 fn command_supports_all_accounts(command: &Commands) -> bool {
     match command {
         Commands::Read(args) => args.uid.is_none(),
-        Commands::Search(_) | Commands::Count(_) | Commands::Quota | Commands::Status => true,
+        Commands::Search(_) | Commands::Count(_) | Commands::Quota(_) | Commands::Status(_) => true,
         _ => false,
     }
 }
@@ -1058,8 +1190,9 @@ fn reject_all_accounts_if_unsupported(cli: &Cli) -> Result<()> {
     );
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct QuotaRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     resource: String,
     used: u64,
@@ -1149,25 +1282,34 @@ fn display_quota_rows(rows: &[QuotaRow], include_account: bool) {
     println!("{table}");
 }
 
-fn cmd_quota_accounts(accounts: &[config::ResolvedAccount]) -> Result<()> {
+fn render_quota_json(rows: &[QuotaRow]) -> Result<String> {
+    serde_json::to_string(rows).context("Failed to serialize quota as JSON")
+}
+
+fn cmd_quota_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Result<()> {
     let include_account =
         accounts.len() > 1 || accounts.iter().any(|account| account.name.is_some());
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = spinner(&format!("Fetching quota for {}...", safe_label(account)));
-            let result = fetch_quota_rows(session, account);
+            let sp = SpinnerGuard::new(&format!("Fetching quota for {}...", safe_label(account)));
+            let result = fetch_quota_rows(session, account)?;
             sp.finish_and_clear();
-            result
+            Ok(result)
         })?;
         rows.append(&mut account_rows);
     }
-    display_quota_rows(&rows, include_account);
+    if json {
+        println!("{}", render_quota_json(&rows)?);
+    } else {
+        display_quota_rows(&rows, include_account);
+    }
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 struct StatusRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
     account: Option<String>,
     folder: String,
     messages: Option<u32>,
@@ -1250,23 +1392,31 @@ fn display_status_rows(rows: &[StatusRow], include_account: bool) {
     println!("{table}");
 }
 
-fn cmd_status_accounts(accounts: &[config::ResolvedAccount]) -> Result<()> {
+fn render_status_json(rows: &[StatusRow]) -> Result<String> {
+    serde_json::to_string(rows).context("Failed to serialize status as JSON")
+}
+
+fn cmd_status_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Result<()> {
     let include_account =
         accounts.len() > 1 || accounts.iter().any(|account| account.name.is_some());
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = spinner(&format!(
+            let sp = SpinnerGuard::new(&format!(
                 "Fetching folder status for {}...",
                 safe_label(account)
             ));
-            let result = fetch_status_rows(session, account);
+            let result = fetch_status_rows(session, account)?;
             sp.finish_and_clear();
-            result
+            Ok(result)
         })?;
         rows.append(&mut account_rows);
     }
-    display_status_rows(&rows, include_account);
+    if json {
+        println!("{}", render_status_json(&rows)?);
+    } else {
+        display_status_rows(&rows, include_account);
+    }
     Ok(())
 }
 
@@ -1277,7 +1427,7 @@ fn cmd_export(
     account_name: Option<&str>,
 ) -> Result<()> {
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
-    let sp = spinner("Searching...");
+    let sp = SpinnerGuard::new("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
     sp.finish_and_clear();
     if let Some(account) = account_name {
@@ -1306,7 +1456,7 @@ fn cmd_export(
         ))
         .with_default(false)
         .prompt()
-        .context("Prompt failed")?;
+        .context("Prompt failed (pass --yes for non-interactive use)")?;
 
         if !confirm {
             println!("Aborted.");
@@ -1314,7 +1464,7 @@ fn cmd_export(
         }
     }
 
-    let sp = spinner("Exporting...");
+    let sp = SpinnerGuard::new("Exporting...");
     let (exported, skipped) =
         export::export_messages(session, &messages, &criteria.folder, &out_dir, args.force)?;
     sp.finish_and_clear();
@@ -1386,7 +1536,7 @@ fn cmd_mark(
     validate_mark_flags(args.read, args.unread, args.set_flagged, args.clear_flagged)?;
 
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
-    let sp = spinner("Searching...");
+    let sp = SpinnerGuard::new("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
     sp.finish_and_clear();
     if let Some(account) = account_name {
@@ -1418,7 +1568,7 @@ fn cmd_mark(
             inquire::Confirm::new(&format!("{action_desc} {} message(s)?", messages.len()))
                 .with_default(false)
                 .prompt()
-                .context("Prompt failed")?;
+                .context("Prompt failed (pass --yes to apply or --dry-run to preview)")?;
 
         if !confirm {
             println!("Aborted.");
@@ -1430,7 +1580,7 @@ fn cmd_mark(
     // Validate every row's mailbox identity before any mutation.
     let groups = search::group_message_uids(&messages, &criteria.folder)?;
 
-    let sp = spinner("Updating flags...");
+    let sp = SpinnerGuard::new("Updating flags...");
 
     let mut total = 0usize;
     let mut update_groups = || -> Result<()> {
@@ -1467,9 +1617,8 @@ fn cmd_mark(
         }
         Ok(())
     };
-    let result = update_groups();
+    update_groups()?;
     sp.finish_and_clear();
-    result?;
 
     println!("Updated {total} message(s).");
     delete::report_vanished(messages.len(), total);
@@ -1588,12 +1737,12 @@ fn count_rows_for_account(
     }
 }
 
-fn display_count_json(
+fn render_count_json(
     accounts: &[config::ResolvedAccount],
     rows: &[CountRow],
     all_folders: bool,
     include_account: bool,
-) {
+) -> serde_json::Value {
     let total: usize = rows.iter().map(|row| row.new).sum();
 
     if !include_account {
@@ -1607,21 +1756,13 @@ fn display_count_json(
                     })
                 })
                 .collect();
-            println!(
-                "{}",
-                serde_json::json!({"folders": folders, "total": total})
-            );
-        } else {
-            let row = rows.first();
-            println!(
-                "{}",
-                serde_json::json!({
-                    "folder": row.and_then(|r| r.folder.as_deref()).unwrap_or(""),
-                    "count": row.map(|r| r.count).unwrap_or(0)
-                })
-            );
+            return serde_json::json!({"folders": folders, "total": total});
         }
-        return;
+        let row = rows.first();
+        return serde_json::json!({
+            "folder": row.and_then(|r| r.folder.as_deref()).unwrap_or(""),
+            "count": row.map(|r| r.count).unwrap_or(0)
+        });
     }
 
     if all_folders {
@@ -1649,27 +1790,35 @@ fn display_count_json(
                 })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({"accounts": account_values, "total": total})
-        );
+        serde_json::json!({"accounts": account_values, "total": total})
     } else {
         let account_values: Vec<serde_json::Value> = accounts
             .iter()
             .map(|account| {
-                let count = rows
-                    .iter()
-                    .find(|row| row.account == account.name)
-                    .map(|row| row.count)
-                    .unwrap_or(0);
-                serde_json::json!({"account": account.label(), "count": count})
+                let row = rows.iter().find(|row| row.account == account.name);
+                serde_json::json!({
+                    "account": account.label(),
+                    "folder": row
+                        .and_then(|r| r.folder.as_deref())
+                        .unwrap_or(&account.default_folder),
+                    "count": row.map(|r| r.count).unwrap_or(0)
+                })
             })
             .collect();
-        println!(
-            "{}",
-            serde_json::json!({"accounts": account_values, "total": total})
-        );
+        serde_json::json!({"accounts": account_values, "total": total})
     }
+}
+
+fn display_count_json(
+    accounts: &[config::ResolvedAccount],
+    rows: &[CountRow],
+    all_folders: bool,
+    include_account: bool,
+) {
+    println!(
+        "{}",
+        render_count_json(accounts, rows, all_folders, include_account)
+    );
 }
 
 fn display_count_text(rows: &[CountRow], all_folders: bool, include_account: bool) {
@@ -1741,10 +1890,10 @@ fn cmd_count_accounts(accounts: &[config::ResolvedAccount], args: &CountArgs) ->
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = spinner(&format!("Counting {}...", safe_label(account)));
-            let result = count_rows_for_account(session, account, args);
+            let sp = SpinnerGuard::new(&format!("Counting {}...", safe_label(account)));
+            let result = count_rows_for_account(session, account, args)?;
             sp.finish_and_clear();
-            result
+            Ok(result)
         })?;
         rows.append(&mut account_rows);
     }
@@ -1781,10 +1930,9 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
             criteria.uid = args.uid;
             criteria.client_order = accounts.len() > 1;
 
-            let sp = spinner(&format!("Searching {}...", safe_label(account)));
-            let result = search::search(session, &mut criteria);
+            let sp = SpinnerGuard::new(&format!("Searching {}...", safe_label(account)));
+            let mut account_messages = search::search(session, &mut criteria)?;
             sp.finish_and_clear();
-            let mut account_messages = result?;
             if let Some(uid) = args.uid {
                 if account_messages.is_empty() {
                     bail!(
@@ -1796,11 +1944,11 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
 
             tag_messages(&mut account_messages, account);
 
-            let sp = spinner(&format!("Fetching from {}...", safe_label(account)));
-            let fetched = read::fetch_message_bodies(session, &account_messages, &criteria.folder);
+            let sp = SpinnerGuard::new(&format!("Fetching from {}...", safe_label(account)));
+            let fetched = read::fetch_message_bodies(session, &account_messages, &criteria.folder)?;
             sp.finish_and_clear();
 
-            Ok((account_messages, fetched?, criteria.folder))
+            Ok((account_messages, fetched, criteria.folder))
         })?;
 
         for ((folder, uid), body) in fetched {
@@ -1829,12 +1977,93 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
     Ok(())
 }
 
+#[derive(Debug)]
+struct UsageError(anyhow::Error);
+
+impl std::fmt::Display for UsageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for UsageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn usage_error(err: anyhow::Error) -> anyhow::Error {
+    UsageError(err).into()
+}
+
+fn validate_filter_args(filter: &FilterArgs) -> Result<()> {
+    if let Some(folder) = &filter.folder {
+        search::validate_folder_name(folder)?;
+    }
+    let criteria = filter.to_criteria(None, "INBOX");
+    search::build_query(&criteria)?;
+    Ok(())
+}
+
+fn validate_cli_usage(cli: &Cli) -> Result<()> {
+    reject_all_accounts_if_unsupported(cli).map_err(usage_error)?;
+    let check: Result<()> = (|| match &cli.command {
+        Commands::Draft(args) => {
+            if let Some(folder) = &args.drafts_folder {
+                search::validate_folder_name(folder)?;
+            }
+            Ok(())
+        }
+        Commands::Reply(args) => {
+            if let Some(folder) = &args.folder {
+                search::validate_folder_name(folder)?;
+            }
+            if let Some(folder) = &args.drafts_folder {
+                search::validate_folder_name(folder)?;
+            }
+            Ok(())
+        }
+        Commands::Attachments(args) => {
+            if let Some(folder) = &args.folder {
+                search::validate_folder_name(folder)?;
+            }
+            Ok(())
+        }
+        Commands::Search(args) => validate_filter_args(&args.filter),
+        Commands::Read(args) => validate_filter_args(&args.filter),
+        Commands::Delete(args) => {
+            validate_filter_args(&args.filter)?;
+            if let Some(folder) = &args.trash_folder {
+                search::validate_folder_name(folder)?;
+            }
+            Ok(())
+        }
+        Commands::Move(args) => {
+            validate_filter_args(&args.filter)?;
+            search::validate_folder_name(&args.dest)?;
+            Ok(())
+        }
+        Commands::Export(args) => validate_filter_args(&args.filter),
+        Commands::Mark(args) => validate_filter_args(&args.filter),
+        Commands::Count(args) => validate_filter_args(&args.filter),
+        Commands::Quota(_)
+        | Commands::Status(_)
+        | Commands::Completions { .. }
+        | Commands::Manpage => Ok(()),
+    })();
+    check.map_err(usage_error)
+}
+
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {}", render_error(&error));
-            std::process::ExitCode::FAILURE
+            if error.downcast_ref::<UsageError>().is_some() {
+                std::process::ExitCode::from(2)
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
     }
 }
@@ -1869,13 +2098,18 @@ fn run() -> Result<()> {
         _ => {}
     }
 
-    // Load config: explicit --config path > default location > empty
-    let cfg = config::Config::load(cli.config.as_deref())?;
-    if let Some(config_path) = cli.config.clone().or_else(config::Config::default_path) {
-        load_config_dotenv(&config_path)?;
-    }
+    validate_cli_usage(&cli)?;
 
-    reject_all_accounts_if_unsupported(&cli)?;
+    // Load config: --no-config > explicit --config path > default location > empty
+    let cfg = if cli.no_config {
+        config::Config::default()
+    } else {
+        let cfg = config::Config::load(cli.config.as_deref())?;
+        if let Some(config_path) = cli.config.clone().or_else(config::Config::default_path) {
+            load_config_dotenv(&config_path)?;
+        }
+        cfg
+    };
 
     let selector = if cli.all_accounts {
         config::AccountSelector::All
@@ -1959,8 +2193,8 @@ fn run() -> Result<()> {
             })
         }
         Commands::Count(args) => cmd_count_accounts(&accounts, args),
-        Commands::Quota => cmd_quota_accounts(&accounts),
-        Commands::Status => cmd_status_accounts(&accounts),
+        Commands::Quota(args) => cmd_quota_accounts(&accounts, args.json),
+        Commands::Status(args) => cmd_status_accounts(&accounts, args.json),
         Commands::Completions { .. } | Commands::Manpage => unreachable!(),
     };
 
@@ -2709,11 +2943,221 @@ mod tests {
         assert!(
             Cli::try_parse_from(["slashmail", "read", "--uid", "42", "--all-folders"]).is_err()
         );
+        assert!(Cli::try_parse_from(["slashmail", "read", "--uid", "42", "--limit", "1"]).is_err());
+        assert!(Cli::try_parse_from(["slashmail", "read", "--uid", "42", "-n", "1"]).is_err());
 
         let all =
             Cli::try_parse_from(["slashmail", "--all-accounts", "read", "--uid", "42"]).unwrap();
         assert!(reject_all_accounts_if_unsupported(&all).is_err());
         let all = Cli::try_parse_from(["slashmail", "--all-accounts", "read"]).unwrap();
         assert!(reject_all_accounts_if_unsupported(&all).is_ok());
+    }
+
+    #[test]
+    fn mark_clap_requires_action_and_rejects_conflicting_flags() {
+        assert!(Cli::try_parse_from(["slashmail", "mark"]).is_err());
+        assert!(Cli::try_parse_from(["slashmail", "mark", "--read", "--unread"]).is_err());
+        assert!(
+            Cli::try_parse_from(["slashmail", "mark", "--set-flagged", "--clear-flagged"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["slashmail", "mark", "--read", "--set-flagged"]).is_ok());
+        assert!(Cli::try_parse_from(["slashmail", "mark", "--unread", "--clear-flagged"]).is_ok());
+        assert!(Cli::try_parse_from(["slashmail", "mark", "--read", "--clear-flagged"]).is_ok());
+    }
+
+    #[test]
+    fn cli_no_config_conflicts_with_config_and_parses_json_and_dry_run_flags() {
+        let cli = Cli::try_parse_from(["slashmail", "--no-config", "status", "--json"]).unwrap();
+        assert!(cli.no_config);
+        let Commands::Status(args) = cli.command else {
+            panic!("expected status command")
+        };
+        assert!(args.json);
+
+        let cli = Cli::try_parse_from(["slashmail", "quota", "--json"]).unwrap();
+        let Commands::Quota(args) = cli.command else {
+            panic!("expected quota command")
+        };
+        assert!(args.json);
+
+        assert!(Cli::try_parse_from([
+            "slashmail",
+            "--config",
+            "config.toml",
+            "--no-config",
+            "status"
+        ])
+        .is_err());
+
+        let cli =
+            Cli::try_parse_from(["slashmail", "attachments", "--save", "--dry-run", "42"]).unwrap();
+        let Commands::Attachments(args) = cli.command else {
+            panic!("expected attachments command")
+        };
+        assert!(args.dry_run);
+        assert!(Cli::try_parse_from(["slashmail", "attachments", "--dry-run", "42"]).is_err());
+        assert!(
+            Cli::try_parse_from(["slashmail", "attachments", "--json", "--dry-run", "42"]).is_err()
+        );
+    }
+
+    #[test]
+    fn render_count_json_includes_folder_in_named_single_folder_mode() {
+        let work = draft_account();
+        let rows = vec![CountRow {
+            account: Some("work".to_string()),
+            folder: Some("Sent".to_string()),
+            count: 7,
+            new: 7,
+        }];
+        let json = render_count_json(std::slice::from_ref(&work), &rows, false, true);
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "accounts": [{
+                    "account": "work",
+                    "folder": "Sent",
+                    "count": 7
+                }],
+                "total": 7
+            })
+        );
+
+        let legacy_rows = vec![CountRow {
+            account: None,
+            folder: Some("INBOX".to_string()),
+            count: 3,
+            new: 3,
+        }];
+        assert_eq!(
+            render_count_json(&[], &legacy_rows, false, false),
+            serde_json::json!({"folder": "INBOX", "count": 3})
+        );
+    }
+
+    #[test]
+    fn render_status_and_quota_json_preserve_optional_account_and_nulls() {
+        let status_json = render_status_json(&[
+            StatusRow {
+                account: None,
+                folder: "INBOX".to_string(),
+                messages: Some(10),
+                unseen: None,
+                recent: Some(1),
+            },
+            StatusRow {
+                account: Some("work".to_string()),
+                folder: "Sent".to_string(),
+                messages: Some(2),
+                unseen: Some(0),
+                recent: Some(0),
+            },
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                {"folder": "INBOX", "messages": 10, "unseen": null, "recent": 1},
+                {"account": "work", "folder": "Sent", "messages": 2, "unseen": 0, "recent": 0}
+            ])
+        );
+
+        let quota_json = render_quota_json(&[
+            QuotaRow {
+                account: None,
+                resource: "STORAGE".to_string(),
+                used: 100,
+                limit: 1000,
+            },
+            QuotaRow {
+                account: Some("work".to_string()),
+                resource: "MESSAGE".to_string(),
+                used: 50,
+                limit: 500,
+            },
+        ])
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&quota_json).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([
+                {"resource": "STORAGE", "used": 100, "limit": 1000},
+                {"account": "work", "resource": "MESSAGE", "used": 50, "limit": 500}
+            ])
+        );
+    }
+
+    #[test]
+    fn validate_cli_usage_rejects_bad_usage_as_usage_error() {
+        for args in [
+            vec!["slashmail", "--all-accounts", "delete", "--yes"],
+            vec!["slashmail", "search", "--since", "bad-date"],
+            vec!["slashmail", "search", "--before", "2025-13-01"],
+            vec!["slashmail", "search", "--larger", "not-a-size"],
+            vec!["slashmail", "search", "--smaller", ""],
+            vec!["slashmail", "search", "--subject", "  "],
+            vec!["slashmail", "count", "-f", "INBOX\r\n"],
+            vec!["slashmail", "move", "--dest", "Archive\x1b", "--yes"],
+            vec!["slashmail", "delete", "--trash-folder", ""],
+            vec![
+                "slashmail",
+                "draft",
+                "--to",
+                "a@b.com",
+                "--drafts-folder",
+                "Drafts\n",
+            ],
+            vec!["slashmail", "reply", "4", "--folder", "INBOX\x00"],
+            vec!["slashmail", "attachments", "4", "--folder", "INBOX\x07"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let err = validate_cli_usage(&cli).unwrap_err();
+            assert!(err.downcast_ref::<UsageError>().is_some(), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_security_warning_flags_symlinks_and_loose_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "SLASHMAIL_PASS=secret\n").unwrap();
+
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(dotenv_security_warning(&dotenv).unwrap(), None);
+
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let warn = dotenv_security_warning(&dotenv).unwrap().unwrap();
+        assert!(warn.contains("chmod 600"));
+
+        let link = dir.path().join(".env.link");
+        symlink(&dotenv, &link).unwrap();
+        let warn = dotenv_security_warning(&link).unwrap().unwrap();
+        assert!(warn.contains("symlink"));
+    }
+
+    #[test]
+    fn missing_password_prompt_context_names_expected_env_var() {
+        let work = draft_account();
+        assert!(missing_password_prompt_context(&work).contains("WORK_PASS"));
+
+        let mut legacy = work.clone();
+        legacy.name = None;
+        legacy.pass_env = None;
+        assert!(missing_password_prompt_context(&legacy).contains("SLASHMAIL_PASS"));
+
+        let mut no_env = work;
+        no_env.pass_env = None;
+        assert!(missing_password_prompt_context(&no_env).contains("pass_env"));
+    }
+
+    #[test]
+    fn spinner_guard_clears_without_panic() {
+        let sp = SpinnerGuard::new("Working...");
+        sp.finish_and_clear();
+        let _dropped = SpinnerGuard::new("Dropped early...");
     }
 }

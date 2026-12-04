@@ -53,34 +53,37 @@ If OpenSSL cannot be discovered on your system, build with
 slashmail [OPTIONS] <COMMAND>
 
 Commands:
-  draft    Save a new unsent email draft
-  reply    Save an unsent reply draft for one message UID
+  draft        Save a new unsent email draft
+  reply        Save an unsent reply draft for one message UID
   attachments  List or save attachments from one message UID
-  search   Search messages by criteria
-  read     Display the content of matching messages
-  delete   Search + delete matching messages (move to Trash)
-  move     Search + move matching messages to a folder
-  export   Search + export matching messages as .eml files
-  mark     Search + set/unset flags on matching messages
-  count    Count matching messages (no header or body fetch)
-  quota    Show mailbox quota usage
-  status   Show per-folder message statistics
+  search       Search messages by criteria
+  read         Display the content of matching messages
+  delete       Search + delete matching messages (move to Trash)
+  move         Search + move matching messages to a folder
+  export       Search + export matching messages as .eml files
+  mark         Search + set/unset flags on matching messages
+  count        Count matching messages (no header or body fetch)
+  quota        Show mailbox quota usage
+  status       Show per-folder message statistics
+  completions  Generate shell completions
 ```
 
 ### Connection options
 
 ```
---host <HOST>      IMAP host [default: 127.0.0.1]
---port <PORT>      IMAP port [default: 1143 plain, 993 TLS]
---tls              Use TLS (required for every non-loopback IMAP host)
--u, --user <USER>  IMAP username (or SLASHMAIL_USER env)
---account <NAME>   Use a named account from config
---all-accounts     Query all configured accounts (read-only commands only)
+    --host <HOST>      IMAP host [default: 127.0.0.1]
+    --port <PORT>      IMAP port [default: 1143 plain, 993 TLS]
+    --tls              Use TLS (required for every non-loopback IMAP host)
+-u, --user <USER>      IMAP username (or SLASHMAIL_USER env)
+    --config <PATH>    Path to config file
+    --no-config        Ignore the default config file
+    --account <NAME>   Named account from config to use
+    --all-accounts     Query all configured accounts (read-only commands only)
 ```
 
 For direct/legacy connections, the password is read from `SLASHMAIL_PASS` or prompted interactively. Named accounts use the environment variable named by their `pass_env` setting.
 
-When a config file is loaded, slashmail automatically loads `.env` from the same directory. Values already present in the process environment take precedence. A missing `.env` is ignored; an unreadable or malformed one is an error. Because `.env` contains plaintext secrets, keep it out of version control and readable only by your user account.
+When a config file is loaded (skipped with `--no-config`), slashmail automatically loads `.env` from the same directory. Values already present in the process environment take precedence. A missing `.env` is ignored; an unreadable or malformed one is an error. Because `.env` contains plaintext secrets, keep it out of version control and readable only by your user account (`chmod 600 .env` on Unix; slashmail warns on stderr if `.env` is a symlink or group/world-readable).
 
 `draft` and `reply` are different because stdin is reserved for the message body: they never prompt for a password. Direct/legacy use requires a nonempty `SLASHMAIL_PASS`. A named account must configure `pass_env`, and that variable must be nonempty in the process environment or adjacent `.env`. Slashmail checks credentials before reading stdin, so a missing password cannot consume a piped draft body.
 
@@ -152,9 +155,11 @@ When `[[accounts]]` is configured, slashmail uses `default_account` by default, 
 
 `--all-accounts` is supported for `search`, `read` (without `--uid`), `count`, `status`, and `quota`. Mutating commands (`delete`, `move`, `mark`), `export`, drafts, replies, and received-attachment inspection require a single account.
 
-Use `--config <PATH>` to specify an alternative config file location.
+Use `--config <PATH>` to specify an alternative config file location, or `--no-config` to ignore the default config file and rely solely on CLI options and environment variables.
 
-`sender` and `drafts_folder` are optional at both the top level and inside an `[[accounts]]` entry. An account value takes precedence over the top-level value. Draft composition falls back to `user` only when it is a valid email mailbox; configure `sender` when the IMAP login is not an email address. `draft_format` (`"plain"` or `"html"`, default `"plain"`) sets the body format for `draft` and `reply`; an account value takes precedence over the top-level value, and `--html` or `--plain` overrides both.
+Each `[[accounts]]` entry requires `name`, `host`, and `user` (`port`, `tls`, `pass_env`, `sender`, `drafts_folder`, `draft_format`, `trash_folder`, and `default_folder` are optional). Top-level connection fields (`host`, `port`, `tls`, `user`) cannot coexist with `[[accounts]]`.
+
+`sender`, `drafts_folder`, `draft_format`, `trash_folder` (default `"Trash"`), and `default_folder` (default `"INBOX"`) are optional at both the top level and inside an `[[accounts]]` entry. An account value takes precedence over the top-level value. Draft composition falls back to `user` only when it is a valid email mailbox; configure `sender` when the IMAP login is not an email address. `draft_format` (`"plain"` or `"html"`, default `"plain"`) sets the body format for `draft` and `reply`, and `--html` or `--plain` overrides both.
 
 The draft destination is resolved in this order: command `--drafts-folder`, the selected account's resolved `drafts_folder` (account value, then top-level value), then exactly one selectable server mailbox marked `\Drafts`. Slashmail fails without saving if the chosen override is invalid or server discovery finds zero or multiple valid Drafts mailboxes.
 
@@ -195,21 +200,26 @@ built, so large attachments may be limited by available memory or the mailbox
 provider.
 
 On success, slashmail prints the account, Drafts folder, UID, recipients, and
-subject. Add `--json` to print the same receipt, plus the draft's
-`message_id`, as one JSON object. This receipt may contain Bcc addresses, so
-avoid copying it into public logs. If the APPEND outcome is reported as
-unknown, inspect the Drafts folder before retrying to avoid creating a
-duplicate.
+subject. Add `--json` to print one JSON object with `account` (the account name,
+or username for direct/legacy connections), `folder`, `uid`, `message_id`, `to`,
+`cc`, `bcc`, and `subject`. This receipt may contain Bcc addresses, so avoid
+copying it into public logs. If the APPEND outcome is reported as unknown,
+inspect the Drafts folder before retrying to avoid creating a duplicate.
 
 ### Received attachments
 
 `attachments <UID>` lists attachments from one message without marking it as
 seen. The output includes MIME part IDs, filenames, content types, and decoded
-sizes; add `--json` for machine-readable output.
+sizes; add `--json` for machine-readable output (a JSON array of objects with
+`part`, `filename`, `content_type`, and `size` in bytes).
 
 ```bash
 # List attachments
 slashmail attachments --account work 1842
+
+# Preview saving every attachment without writing files
+slashmail attachments --account work --save --dry-run \
+  --output-dir './received files' 1842
 
 # Save every attachment
 slashmail attachments --account work --save \
@@ -222,40 +232,44 @@ slashmail attachments --account work --save \
 
 Saving aborts before writing anything if a destination already exists, and
 stops rather than overwrite an earlier part when two names resolve to the same
-file (case- or accent-insensitive filesystems). Add
-`--force` to replace existing files. Filenames are sanitized and kept inside
-the output directory. Only parts declared as attachments are exposed;
+file (case- or accent-insensitive filesystems). Add `--dry-run` (with `--save`)
+to preview the selected attachments and destination directory without writing
+files, or `--force` to replace existing files. Filenames are sanitized and kept
+inside the output directory. Only parts declared as attachments are exposed;
 inline/CID parts and attachments nested inside another attached message are
 not extracted.
 
 ### Reading one message by UID
 
 `read --uid <UID>` displays exactly that message from the selected folder
-instead of the newest filter match. The folder is `--folder`, or else the
-account's configured `default_folder` (INBOX if unset); UIDs are only unique
-within one folder, so pass `--folder` explicitly when reusing a UID from
-`search`. It fails when no message with that UID exists and cannot be combined
-with `--all-folders` or `--all-accounts`. Like every read, it does not mark the
-message as seen.
+instead of the newest filter match (and cannot be combined with `--limit`). The
+folder is `--folder`, or else the account's configured `default_folder` (INBOX
+if unset); UIDs are only unique within one folder, so pass `--folder`
+explicitly when reusing a UID from `search`. It fails when no message with that
+UID exists and cannot be combined with `--all-folders` or `--all-accounts`. Like
+every read, it does not mark the message as seen.
 
 ```bash
 slashmail read --account work --folder INBOX --uid 1842
 slashmail read --account work --folder INBOX --uid 1842 --json
 ```
 
-`read --json` prints an array with one object per message: `uid`, `folder`,
-`message_id`, `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/
-`subject` headers, `timestamp`, `seen`/`answered`/`flagged`, the decoded text
-`body`, and `attachments` (MIME `part`, `filename`, `content_type`, `size`).
+`read --json` prints an array with one object per message: optional `account`
+(included when a named account is used, omitted for direct/legacy connections),
+`folder` (always the non-null server folder name), `uid`, `message_id` (or
+`null`), `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/`subject`
+headers, `timestamp`, `seen`/`answered`/`flagged`, the decoded text `body`, and
+`attachments` (`part`, `filename`, `content_type`, `size` in bytes or `null`).
 Pass an attachment's `part` to `attachments --save --part`.
 
-### JSON search fields
+### JSON output schemas
 
-Each `search --json` row contains `uid`, `folder` (set with `--all-folders`),
-`from`, `subject`, `date`, `timestamp`, `size`, the thread identifiers
-`message_id` (or `null`), `in_reply_to`, and `references` (arrays of
-angle-bracketed IDs), and the `seen`, `answered`, and `flagged` booleans.
-Rows include `account` when a named account is used. `from`, `subject`, and
+Each `search --json` row contains `uid`, `folder` (the server's listed folder
+name with `--all-folders`, or `null` for single-folder searches), `from`,
+`subject`, `date`, `timestamp`, `size`, the thread identifiers `message_id` (or
+`null`), `in_reply_to`, and `references` (arrays of angle-bracketed IDs), and the
+`seen`, `answered`, and `flagged` booleans. Rows include `account` when a named
+account is used (omitted for direct/legacy connections). `from`, `subject`, and
 `date` are the full decoded values; only the terminal table shortens them.
 
 ```bash
@@ -264,12 +278,20 @@ slashmail search --since 7d --json |
   jq '.[] | select(.answered | not) | {uid, subject, message_id}'
 ```
 
+- `count --json` returns:
+  - Direct/legacy single-folder: `{"folder": "...", "count": N}`
+  - Direct/legacy `--all-folders`: `{"folders": [{"folder": "...", "count": N}, ...], "total": N}`
+  - Named account(s) single-folder: `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}`
+  - Named account(s) `--all-folders`: `{"accounts": [{"account": "...", "folders": [{"folder": "...", "count": N}, ...], "total": N}], "total": N}`
+- `status --json` returns an array of objects with optional `account` (included for named accounts), `folder` (server-listed folder name), `messages`, `unseen`, and `recent` (each `u32` or `null` when unknown).
+- `quota --json` returns an array of objects with optional `account` (included for named accounts), `resource` (for example `"STORAGE"` or `"MESSAGE"`), `used`, and `limit` (`STORAGE` values are in KiB per RFC 2087).
+
 ### Filter options
 
 Search, read, count, and bulk message commands share these filter options:
 
 ```
--f, --folder <FOLDER>    Folder to search [default: INBOX]
+-f, --folder <FOLDER>    Folder to search [default: configured default_folder, or INBOX]
     --all-folders        Search across all folders (excludes Trash, Junk/Spam, All Mail, and folders inside them)
     --subject <TEXT>     Subject contains
     --from <TEXT>        From address contains
@@ -287,8 +309,9 @@ Search, read, count, and bulk message commands share these filter options:
     --unflagged          Only unflagged messages
     --answered           Only replied-to messages
     --draft              Only draft messages
--n, --limit <N>          Limit number of results
 ```
+
+`search`, `read` (defaults `-n` to `1`), `delete`, `move`, `export`, and `mark` also accept `-n, --limit <N>` to cap the number of messages acted on or returned. `count` does not accept `-n`/`--limit`.
 
 All filter criteria are AND'd together. Omitting all criteria matches all messages. Text filters (`--subject`, `--from`, `--to`, `--cc`, `--body`, `--text`) must not be empty, so an unset shell variable cannot turn a filter into "match everything". `--folder` and `--all-folders` cannot be combined.
 
@@ -309,7 +332,7 @@ Commands that modify messages (`delete`, `move`, `mark`) support:
 --dry-run   Show what would happen without acting
 ```
 
-`delete` also supports `--trash-folder <NAME>` (default: `Trash`) for servers that use a different name (e.g. `Deleted Items`, `[Gmail]/Trash`).
+`delete` also supports `--trash-folder <NAME>` (default: configured `trash_folder`, or `Trash`) for servers that use a different name (e.g. `Deleted Items`, `[Gmail]/Trash`).
 
 `move` requires `--dest <FOLDER>`; `--to` stays the recipient filter, as in every other command.
 
@@ -404,7 +427,7 @@ export SLASHMAIL_PASS=app-password
 slashmail status
 ```
 
-### Shell completions
+### Shell completions and man page
 
 ```bash
 # Bash
@@ -415,6 +438,15 @@ slashmail completions zsh > ~/.zfunc/_slashmail
 
 # Fish
 slashmail completions fish > ~/.config/fish/completions/slashmail.fish
+
+# PowerShell
+slashmail completions powershell > slashmail.ps1
+
+# Elvish
+slashmail completions elvish > slashmail.elv
+
+# Man page
+slashmail manpage > slashmail.1
 ```
 
 ## Safety
@@ -497,7 +529,7 @@ Other IMAP4rev1 servers should work. `delete` and `move` need `MOVE` or `UIDPLUS
 
 - `0` — Success
 - `1` — Error (connection failure, invalid credentials, refused operation, etc.)
-- `2` — Invalid command-line usage
+- `2` — Invalid command-line usage (invalid flags, unsupported `--all-accounts`, invalid `--since`/`--before`/`--larger`/`--smaller`, empty text filters, or invalid folder names — validated before loading config or connecting)
 
 All errors print to stderr. Combine `--yes` with cron or scripts for unattended operation.
 
