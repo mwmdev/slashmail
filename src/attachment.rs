@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use anyhow::{anyhow, bail, Context, Result};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, ContentArrangement, Table};
-use mailparse::DispositionType;
+use mailparse::{DispositionType, MailHeaderMap};
 use serde::Serialize;
 
 use crate::display;
@@ -82,7 +82,21 @@ pub struct SavedAttachment {
 }
 
 pub(crate) fn is_attachment(part: &mailparse::ParsedMail<'_>) -> bool {
-    part.get_content_disposition().disposition == DispositionType::Attachment
+    if part.get_content_disposition().disposition == DispositionType::Attachment {
+        return true;
+    }
+    if part
+        .headers
+        .get_first_value("Content-Disposition")
+        .is_some()
+    {
+        return false;
+    }
+    let mime = part.ctype.mimetype.to_ascii_lowercase();
+    mime == "message/rfc822"
+        || (!mime.starts_with("text/")
+            && !mime.starts_with("multipart/")
+            && part.ctype.params.contains_key("name"))
 }
 
 pub fn is_unsafe_filename_character(character: char) -> bool {
@@ -104,7 +118,13 @@ fn attachment_filename(part: &mailparse::ParsedMail<'_>) -> String {
         .get("filename")
         .cloned()
         .or_else(|| part.ctype.params.get("name").cloned())
-        .unwrap_or_else(|| "unnamed".to_string())
+        .unwrap_or_else(|| {
+            if part.ctype.mimetype.eq_ignore_ascii_case("message/rfc822") {
+                "message.eml".to_string()
+            } else {
+                "unnamed".to_string()
+            }
+        })
 }
 
 fn walk_attachment_parts<'a, F>(parsed: &'a mailparse::ParsedMail<'a>, mut visit: F)
@@ -402,7 +422,7 @@ fn plan_destinations<'a>(
         let mut duplicate = None;
         let filename = loop {
             let candidate = filename_with_suffix(&base, duplicate);
-            if allocated.insert(candidate.to_lowercase()) {
+            if allocated.insert(candidate.to_uppercase()) {
                 break candidate;
             }
             duplicate = Some(duplicate.map_or(2, |number| number + 1));
@@ -518,10 +538,13 @@ fn created_this_run(created: &HashSet<(u64, u64)>, path: &Path) -> Result<bool> 
     }
 }
 
-/// Exclusively create an owner-only output file. With `force`, an existing
-/// regular file or symlink entry is removed first (never followed); other
-/// entry types are refused. Without `force`, an existing entry yields
-/// `AlreadyExists` so callers choose between skipping and failing.
+/// Exclusively create an output file without following symlinks. On Unix,
+/// files are created with mode `0o600` (owner read/write only). On Windows,
+/// `OpenOptions` relies on the parent output directory's inherited DACL, so on
+/// shared systems users should save into an owner-private directory. With
+/// `force`, an existing regular file or symlink entry is removed first (never
+/// followed); other entry types are refused. Without `force`, an existing entry
+/// yields `AlreadyExists` so callers choose between skipping and failing.
 pub(crate) fn create_output_file(path: &Path, force: bool) -> io::Result<File> {
     if force {
         match fs::symlink_metadata(path) {
@@ -924,5 +947,47 @@ Content-Transfer-Encoding: base64\r\n\
                 .is_symlink());
             assert_eq!(fs::read(destination).unwrap(), [0x00, 0xff, 0x11]);
         }
+    }
+
+    #[test]
+    fn rfc822_and_named_nontext_without_disposition_are_attachments() {
+        let raw = b"Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nBody\r\n\
+--m\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\n\r\npdf-bytes\r\n\
+--m\r\nContent-Type: message/rfc822\r\n\r\nFrom: a@example.com\r\nSubject: Fwd\r\n\r\nhi\r\n\
+--m\r\nContent-Type: image/png; name=\"inline.png\"\r\nContent-Disposition: inline; filename=\"inline.png\"\r\n\r\npng\r\n\
+--m--";
+        let attachments = attachments_from_message(raw, &[]).unwrap();
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| (
+                    a.part.to_string(),
+                    a.filename.as_str(),
+                    a.content_type.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("2".to_string(), "report.pdf", "application/pdf"),
+                ("3".to_string(), "message.eml", "message/rfc822"),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_destinations_deduplicates_using_ntfs_upcase_folding() {
+        // Greek lowercase sigma (U+03C3) and final sigma (U+03C2) have distinct
+        // `.to_lowercase()` forms but both `.to_uppercase()` to `Σ`.
+        let attachments = vec![
+            received("1", "σ.txt", b"one"),
+            received("2", "ς.txt", b"two"),
+        ];
+        let dir = Path::new("out");
+        let planned = plan_destinations(&attachments, &[], dir).unwrap();
+        let names: Vec<_> = planned
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["σ.txt", "ς (2).txt"]);
     }
 }

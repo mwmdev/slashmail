@@ -217,16 +217,14 @@ pub fn resolve_destination(
 pub fn require_exact_source(fetches: Vec<MessageFetch>, requested_uid: u32) -> Result<Vec<u8>> {
     let mut matching = fetches
         .into_iter()
-        .filter(|fetch| fetch.uid == Some(requested_uid));
+        .filter(|fetch| fetch.uid == Some(requested_uid) && fetch.body.is_some());
     let fetch = matching
         .next()
         .ok_or_else(|| anyhow!("Source message UID {requested_uid} was not found"))?;
     if matching.next().is_some() {
         bail!("Source message UID {requested_uid} returned more than one message");
     }
-    fetch
-        .body
-        .ok_or_else(|| anyhow!("Source message UID {requested_uid} has no message body"))
+    Ok(fetch.body.expect("filtered to body.is_some()"))
 }
 
 pub fn save_composed_draft<F>(
@@ -275,12 +273,17 @@ pub fn recover_uid(
     let mut exact = Vec::new();
     for uid in candidates {
         let fetches = session.fetch_message_id_header(uid)?;
-        if fetches.len() != 1 || fetches[0].uid != Some(uid) {
-            continue;
-        }
-        let Some(header) = fetches[0].header.as_deref() else {
+        let mut headers = fetches.iter().filter_map(|fetch| {
+            (fetch.uid == Some(uid))
+                .then_some(fetch.header.as_deref())
+                .flatten()
+        });
+        let Some(header) = headers.next() else {
             continue;
         };
+        if headers.next().is_some() {
+            continue;
+        }
         if parsed_message_id(header).as_deref() == Some(message_id) {
             exact.push(uid);
         }
@@ -696,18 +699,14 @@ fn is_valid_message_id(id: &str) -> bool {
     if !id.is_ascii() || id.bytes().any(|byte| byte.is_ascii_control()) {
         return false;
     }
-    let mut parts = id.split('@');
-    let Some(left) = parts.next() else {
+    let Some((left, right)) = id.rsplit_once('@') else {
         return false;
     };
-    let Some(right) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() || left.is_empty() || right.is_empty() {
+    if left.is_empty() || right.is_empty() {
         return false;
     }
 
-    is_dot_atom(left)
+    (is_dot_atom(left) || is_no_fold_quote(left))
         && (is_dot_atom(right)
             || (right.starts_with('[')
                 && right.ends_with(']')
@@ -715,6 +714,31 @@ fn is_valid_message_id(id: &str) -> bool {
                 && right[1..right.len() - 1]
                     .bytes()
                     .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'[' | b']' | b'\\'))))
+}
+
+fn is_no_fold_quote(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return false;
+    };
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            if !(b' '..=b'~').contains(&byte) {
+                return false;
+            }
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if matches!(byte, 0x21 | 0x23..=0x5b | 0x5d..=0x7e) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    !escaped
 }
 
 fn is_dot_atom(value: &str) -> bool {
@@ -1355,7 +1379,7 @@ References: <first@example.com> (escaped \\( note) <second@example.com>\r\n\r\nB
     fn legal_header_tabs_survive_drafting_but_other_controls_fail() {
         let mut input = new_input();
         input.subject = "First\tSecond".to_string();
-        input.to = vec![parse_mailbox("Alice\tSmith <alice@example.com>", "To").unwrap()];
+        input.to = vec![parse_mailbox("\"Alice\tSmith\" <alice@example.com>", "To").unwrap()];
         let composed = compose_new_draft(input).unwrap();
         let parsed = mailparse::parse_mail(&composed.bytes).unwrap();
         assert_eq!(
@@ -1829,5 +1853,68 @@ Content-Transfer-Encoding: base64\r\n\r\n\
         );
         assert!(!rendered.chars().any(char::is_control));
         assert_eq!(rendered.lines().count(), 1);
+    }
+
+    #[test]
+    fn exact_source_and_recover_uid_ignore_unsolicited_headerless_fetches() {
+        let fetched = vec![
+            MessageFetch {
+                uid: Some(42),
+                body: None,
+            },
+            MessageFetch {
+                uid: Some(42),
+                body: Some(b"source body".to_vec()),
+            },
+            MessageFetch {
+                uid: Some(99),
+                body: Some(b"other".to_vec()),
+            },
+        ];
+        assert_eq!(require_exact_source(fetched, 42).unwrap(), b"source body");
+
+        let draft = composed_for_save();
+        let mut session = FakeSession {
+            append: Some(AppendAttempt::Saved { uid: None }),
+            search: vec![11],
+            headers: [(
+                11,
+                vec![
+                    HeaderFetch {
+                        uid: Some(11),
+                        header: None,
+                    },
+                    HeaderFetch {
+                        uid: Some(99),
+                        header: Some(b"Message-ID: <wrong@example.com>\r\n\r\n".to_vec()),
+                    },
+                    header_fetch(11, &draft.message_id),
+                ],
+            )]
+            .into_iter()
+            .collect(),
+            ..FakeSession::default()
+        };
+        assert_eq!(
+            recover_uid(&mut session, "Drafts", &draft.message_id).unwrap(),
+            Some(11)
+        );
+    }
+
+    #[test]
+    fn references_preserve_no_fold_quote_message_ids() {
+        let source = b"From: sender@example.com\r\n\
+Message-ID: <\"child@id\"@example.com>\r\n\
+References: <\"root.1\"@example.com> <\"mid\\@2\"@example.com>\r\n\r\nBody";
+        let composed = compose_reply(source, BodyFormat::Plain, false).unwrap();
+        let parsed = mailparse::parse_mail(&composed.bytes).unwrap();
+        assert_eq!(
+            header_value(&parsed, "In-Reply-To").as_deref(),
+            Some("<\"child@id\"@example.com>")
+        );
+        assert_eq!(
+            header_value(&parsed, "References").as_deref(),
+            Some("<\"root.1\"@example.com> <\"mid\\@2\"@example.com> <\"child@id\"@example.com>")
+        );
     }
 }

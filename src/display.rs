@@ -1,4 +1,39 @@
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, ContentArrangement, Table};
+use indicatif::{ProgressBar, ProgressStyle};
+use std::time::Duration;
+
+/// RAII wrapper around an indicatif spinner that always clears stderr on drop.
+pub struct SpinnerGuard {
+    pb: Option<ProgressBar>,
+}
+
+impl SpinnerGuard {
+    pub fn finish(mut self) {
+        if let Some(pb) = self.pb.take() {
+            pb.finish_and_clear();
+        }
+    }
+}
+
+impl Drop for SpinnerGuard {
+    fn drop(&mut self) {
+        if let Some(pb) = self.pb.take() {
+            pb.finish_and_clear();
+        }
+    }
+}
+
+pub fn spinner(msg: &str) -> SpinnerGuard {
+    let pb = ProgressBar::new_spinner();
+    pb.set_style(
+        ProgressStyle::default_spinner()
+            .template("{spinner:.cyan} {msg}")
+            .unwrap(),
+    );
+    pb.set_message(msg.to_string());
+    pb.enable_steady_tick(Duration::from_millis(80));
+    SpinnerGuard { pb: Some(pb) }
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MessageRow {
@@ -544,5 +579,12 @@ mod tests {
         let json = serde_json::to_string(&messages).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["account"], "work");
+    }
+
+    #[test]
+    fn spinner_guard_finish_and_drop_do_not_panic() {
+        let sp = spinner("Testing...");
+        sp.finish();
+        let _dropped = spinner("Dropping...");
     }
 }

@@ -117,7 +117,10 @@ const MONTH_ABBRS: [&str; 12] = [
 const MAX_UID_SET_LENGTH: usize = 4000;
 
 fn format_imap_date(day: u32, month: u32, year: i64) -> Result<String> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+    {
         bail!("Invalid computed date: {year}-{month:02}-{day:02}");
     }
     Ok(format!(
@@ -131,9 +134,9 @@ fn format_imap_date(day: u32, month: u32, year: i64) -> Result<String> {
 /// Convert seconds since epoch to (year, month, day) using civil calendar math.
 fn epoch_to_date(secs: i64) -> (i64, u32, u32) {
     // Algorithm from Howard Hinnant's chrono-Compatible Low-Level Date Algorithms
-    let z = secs / 86400 + 719468;
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
-    let doe = (z - era * 146097) as u32;
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = (yoe as i64) + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
@@ -192,7 +195,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
         2 => {
-            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            if year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0) {
                 29
             } else {
                 28
@@ -321,41 +324,39 @@ fn parse_size(s: &str) -> Result<u64> {
 
 /// Parse SORT response bytes into a Vec of UIDs (preserving server order).
 fn parse_sort_response(data: &[u8]) -> Result<Vec<u32>> {
-    let text = String::from_utf8_lossy(data);
     let mut uids = Vec::new();
-    let mut saw_sort = false;
+    let mut rest = data;
 
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("* SORT ") {
-            saw_sort = true;
-            for tok in rest.split_whitespace() {
-                if let Ok(uid) = tok.parse::<u32>() {
-                    uids.push(uid);
-                }
+    while !rest.is_empty() {
+        let (remaining, response) = imap_proto::parser::parse_response(rest)
+            .map_err(|_| anyhow::anyhow!("Unexpected SORT response format"))?;
+        match response {
+            imap_proto::Response::MailboxData(imap_proto::MailboxDatum::Sort(ids)) => {
+                uids.extend(ids.into_iter().filter(|&uid| uid != 0));
             }
-        }
-        // Check for error in tagged response (format: "tag NO ..." or "tag BAD ...")
-        if !line.starts_with('*') {
-            let mut tokens = line.splitn(3, ' ');
-            if let (Some(_tag), Some(status)) = (tokens.next(), tokens.next()) {
-                if status == "NO" || status == "BAD" {
-                    bail!("SORT command rejected by server: {line}");
+            imap_proto::Response::Done { status, .. } => match status {
+                imap_proto::Status::Ok => {}
+                imap_proto::Status::No | imap_proto::Status::Bad | imap_proto::Status::Bye => {
+                    bail!("SORT command rejected by server");
                 }
+                _ => bail!("Unexpected SORT status"),
+            },
+            imap_proto::Response::Data {
+                status: imap_proto::Status::Bye,
+                ..
+            } => {
+                bail!("Server sent BYE during SORT");
             }
+            _ => {}
         }
-    }
-
-    // Empty SORT response (no matches) is valid — server sends "* SORT" with no UIDs
-    // or may omit the line entirely
-    if !saw_sort && !uids.is_empty() {
-        bail!("Unexpected SORT response format");
+        rest = remaining;
     }
 
     Ok(uids)
 }
 
 /// Try UID SORT (REVERSE DATE), returns Ok(Some(ordered_uids)) if server supports SORT,
-/// Ok(None) if not, or Err on failure.
+/// Ok(None) if SORT is unsupported/rejected/unparseable, or Err on transport failure.
 fn try_uid_sort(session: &mut ImapSession, query: &str) -> Result<Option<Vec<u32>>> {
     if !session.has_capability("SORT") {
         return Ok(None);
@@ -363,17 +364,28 @@ fn try_uid_sort(session: &mut ImapSession, query: &str) -> Result<Option<Vec<u32
 
     let cmd = format!("UID SORT (REVERSE DATE) UTF-8 {query}");
     match session.run_command_and_read_response(&cmd) {
-        Ok(data) => {
-            let uids = parse_sort_response(&data)?;
-            Ok(Some(uids))
-        }
-        Err(e) => {
+        Ok(data) => match parse_sort_response(&data) {
+            Ok(uids) => Ok(Some(uids)),
+            Err(e) => {
+                eprintln!(
+                    "SORT failed, falling back to SEARCH: {}",
+                    sanitize_terminal_field(&e.to_string())
+                );
+                Ok(None)
+            }
+        },
+        Err(
+            e @ (imap::error::Error::No(_)
+            | imap::error::Error::Bad(_)
+            | imap::error::Error::Parse(_)),
+        ) => {
             eprintln!(
                 "SORT failed, falling back to SEARCH: {}",
                 sanitize_terminal_field(&e.to_string())
             );
             Ok(None)
         }
+        Err(e) => Err(e).context("IMAP SORT failed"),
     }
 }
 
@@ -466,7 +478,6 @@ fn fetch_messages(
     })?;
     let rows = RowFetch {
         folder,
-        include_folder: merged,
         uid_validity: opened.uid_validity,
     };
 
@@ -476,13 +487,33 @@ fn fetch_messages(
         None
     };
     let mut messages = match sorted {
-        // Server SORT order is kept, and the limit applies before FETCH.
-        Some(mut uids) => {
-            if let Some(n) = limit {
-                uids.truncate(n);
+        // Server SORT order is kept; backfill if vanished messages drop rows below limit.
+        Some(uids) => {
+            let mut seen = HashSet::with_capacity(uids.len());
+            let unique_uids: Vec<u32> = uids.into_iter().filter(|uid| seen.insert(*uid)).collect();
+            match limit {
+                Some(0) => Vec::new(),
+                Some(n) => {
+                    let mut collected = Vec::with_capacity(n.min(unique_uids.len()));
+                    let mut offset = 0;
+                    while collected.len() < n && offset < unique_uids.len() {
+                        let needed = n - collected.len();
+                        let end = (offset + needed).min(unique_uids.len());
+                        let batch = &unique_uids[offset..end];
+                        let mut by_uid = rows.fetch(session, batch)?;
+                        collected.extend(batch.iter().filter_map(|uid| by_uid.remove(uid)));
+                        offset = end;
+                    }
+                    collected
+                }
+                None => {
+                    let mut by_uid = rows.fetch(session, &unique_uids)?;
+                    unique_uids
+                        .iter()
+                        .filter_map(|uid| by_uid.remove(uid))
+                        .collect()
+                }
             }
-            let mut by_uid = rows.fetch(session, &uids)?;
-            uids.iter().filter_map(|uid| by_uid.remove(uid)).collect()
         }
         None => newest_by_date(session, query, limit, &rows)?,
     };
@@ -592,15 +623,13 @@ fn newest_by_date(
 /// Builds header rows for UIDs of the selected mailbox.
 struct RowFetch<'a> {
     folder: &'a str,
-    include_folder: bool,
     uid_validity: Option<u32>,
 }
 
 impl RowFetch<'_> {
     /// Rows for `uids`, keyed by UID. Servers may interleave unsolicited
     /// FETCH responses (flag changes made by other clients): only requested
-    /// UIDs become rows, and a flags-only response never replaces a row that
-    /// has headers.
+    /// UIDs with header data become rows.
     fn fetch(&self, session: &mut ImapSession, uids: &[u32]) -> Result<HashMap<u32, MessageRow>> {
         let requested: HashSet<u32> = uids.iter().copied().collect();
         let mut by_uid = HashMap::new();
@@ -627,9 +656,7 @@ impl RowFetch<'_> {
                         continue;
                     }
                 };
-                if !requested.contains(&uid)
-                    || (fetch.header().is_none() && by_uid.contains_key(&uid))
-                {
+                if !requested.contains(&uid) || fetch.header().is_none() {
                     continue;
                 }
                 by_uid.insert(uid, self.row(uid, fetch));
@@ -640,38 +667,67 @@ impl RowFetch<'_> {
 
     fn row(&self, uid: u32, fetch: &imap::types::Fetch<'_>) -> MessageRow {
         let header_bytes = fetch.header().unwrap_or(b"");
-        let (mut subject, mut from, mut date) = (String::new(), String::new(), String::new());
-        let (mut message_id, mut in_reply_to, mut references) = (None, Vec::new(), Vec::new());
+        let mut subject: Option<String> = None;
+        let mut from: Option<String> = None;
+        let mut date: Option<String> = None;
+        let mut message_id: Option<Option<String>> = None;
+        let mut in_reply_to: Option<Vec<String>> = None;
+        let mut references: Option<Vec<String>> = None;
 
         if let Ok((headers, _)) = mailparse::parse_headers(header_bytes) {
             for h in &headers {
                 match h.get_key().to_lowercase().as_str() {
-                    "subject" => subject = h.get_value(),
-                    "from" => from = h.get_value(),
-                    "date" => date = h.get_value(),
-                    "message-id" => message_id = message_ids(&h.get_value()).into_iter().next(),
-                    "in-reply-to" => in_reply_to = message_ids(&h.get_value()),
-                    "references" => references = message_ids(&h.get_value()),
+                    "subject" if subject.is_none() => subject = Some(h.get_value()),
+                    "from" if from.is_none() => from = Some(h.get_value()),
+                    "date" if date.is_none() => date = Some(h.get_value()),
+                    "message-id" if message_id.is_none() => {
+                        message_id = Some(message_ids(&h.get_value()).into_iter().next());
+                    }
+                    "in-reply-to" if in_reply_to.is_none() => {
+                        in_reply_to = Some(message_ids(&h.get_value()));
+                    }
+                    "references" if references.is_none() => {
+                        references = Some(message_ids(&h.get_value()));
+                    }
                     _ => {}
                 }
             }
         } else {
             for line in String::from_utf8_lossy(header_bytes).lines() {
                 if let Some(v) = line.strip_prefix("Subject: ") {
-                    subject = v.to_string();
+                    if subject.is_none() {
+                        subject = Some(v.to_string());
+                    }
                 } else if let Some(v) = line.strip_prefix("From: ") {
-                    from = v.to_string();
+                    if from.is_none() {
+                        from = Some(v.to_string());
+                    }
                 } else if let Some(v) = line.strip_prefix("Date: ") {
-                    date = v.to_string();
+                    if date.is_none() {
+                        date = Some(v.to_string());
+                    }
                 } else if let Some(v) = line.strip_prefix("Message-ID: ") {
-                    message_id = message_ids(v).into_iter().next();
+                    if message_id.is_none() {
+                        message_id = Some(message_ids(v).into_iter().next());
+                    }
                 } else if let Some(v) = line.strip_prefix("In-Reply-To: ") {
-                    in_reply_to = message_ids(v);
+                    if in_reply_to.is_none() {
+                        in_reply_to = Some(message_ids(v));
+                    }
                 } else if let Some(v) = line.strip_prefix("References: ") {
-                    references = message_ids(v);
+                    if references.is_none() {
+                        references = Some(message_ids(v));
+                    }
                 }
             }
         }
+
+        let subject = subject.unwrap_or_default();
+        let from = from.unwrap_or_default();
+        let date = date.unwrap_or_default();
+        let message_id = message_id.flatten();
+        let in_reply_to = in_reply_to.unwrap_or_default();
+        let references = references.unwrap_or_default();
 
         let flags = fetch.flags();
         let has_flag = |wanted, name| has_system_flag(flags, wanted, name);
@@ -679,7 +735,7 @@ impl RowFetch<'_> {
         MessageRow {
             account: None,
             uid,
-            folder: self.include_folder.then(|| self.folder.to_string()),
+            folder: Some(self.folder.to_string()),
             from,
             subject,
             date,
@@ -777,7 +833,11 @@ fn is_excluded_special(mailbox: &MailboxListing, proton_bridge: bool) -> bool {
     {
         return true;
     }
-    if proton_bridge && (mailbox.name == "Labels" || mailbox.has_attribute("\\Flagged")) {
+    if proton_bridge
+        && (mailbox.name == "Labels"
+            || mailbox.name.starts_with("Labels/")
+            || mailbox.has_attribute("\\Flagged"))
+    {
         return true;
     }
     let lower = mailbox.name.to_lowercase();
@@ -802,15 +862,19 @@ fn searchable(folders: &[MailboxListing], proton_bridge: bool) -> Vec<String> {
         .iter()
         .filter(|mailbox| is_excluded_special(mailbox, proton_bridge))
         .collect();
-    folders
-        .iter()
-        .filter(|mailbox| {
-            mailbox.is_selectable()
-                && !is_excluded_special(mailbox, proton_bridge)
-                && !excluded.iter().any(|parent| parent.contains(mailbox))
-        })
-        .map(|mailbox| mailbox.name.clone())
-        .collect()
+    let mut selected: Vec<String> = Vec::new();
+    for mailbox in folders {
+        if mailbox.is_selectable()
+            && !is_excluded_special(mailbox, proton_bridge)
+            && !excluded.iter().any(|parent| parent.contains(mailbox))
+            && !selected
+                .iter()
+                .any(|seen| same_mailbox(seen, &mailbox.name))
+        {
+            selected.push(mailbox.name.clone());
+        }
+    }
+    selected
 }
 
 /// Whether two mailbox names refer to the same mailbox: exact comparison,
@@ -905,14 +969,23 @@ fn drop_gmail_label_duplicates(messages: Vec<MessageRow>) -> Vec<MessageRow> {
         .collect()
 }
 
+/// The server's listed [`MailboxListing`] for a user-supplied folder, or
+/// `None` if it is not listed.
+pub fn lookup_mailbox(
+    session: &mut ImapSession,
+    requested: &str,
+) -> Result<Option<MailboxListing>> {
+    validate_folder_name(requested)?;
+    let folders = session.list_all().context("Failed to list folders")?;
+    Ok(MailboxListing::find(&folders, requested).cloned())
+}
+
 /// The server's listed name for a user-supplied folder, or `None` if it is
 /// not listed. Accepts the listed name itself or its decoded form
 /// ([`MailboxListing::find`]). The LIST pattern is the constant `*` so user
 /// input never acts as a wildcard pattern.
 pub fn lookup_folder(session: &mut ImapSession, requested: &str) -> Result<Option<String>> {
-    validate_folder_name(requested)?;
-    let folders = session.list_all().context("Failed to list folders")?;
-    Ok(MailboxListing::find(&folders, requested).map(|mailbox| mailbox.name.clone()))
+    Ok(lookup_mailbox(session, requested)?.map(|mailbox| mailbox.name))
 }
 
 /// Like [`lookup_folder`], but a folder that is not listed is an error.
@@ -1608,5 +1681,207 @@ mod tests {
         assert!(same_mailbox("inbox", "INBOX"));
         assert!(same_mailbox("Archive", "Archive"));
         assert!(!same_mailbox("archive", "Archive"));
+    }
+
+    #[test]
+    fn parse_date_validates_calendar_days_and_year_bounds() {
+        assert_eq!(parse_date("2024-02-29").unwrap(), "29-Feb-2024");
+        assert!(parse_date("2025-02-29").is_err());
+        assert!(parse_date("2025-02-30").is_err());
+        assert!(parse_date("2025-04-31").is_err());
+        assert!(parse_date("0000-01-01").is_err());
+        assert!(format_imap_date(1, 1, 0).is_err());
+        assert!(format_imap_date(1, 1, 10000).is_err());
+    }
+
+    #[test]
+    fn epoch_to_date_handles_pre_1970_dates_with_euclid() {
+        assert_eq!(epoch_to_date(-1), (1969, 12, 31));
+        assert_eq!(epoch_to_date(-86_400), (1969, 12, 31));
+        assert_eq!(epoch_to_date(-86_401), (1969, 12, 30));
+    }
+
+    #[test]
+    fn parse_sort_response_handles_case_insensitivity_and_zero_uid() {
+        let data = b"* 5 EXISTS\r\n* sort 0 42 7 0\r\nA001 OK SORT completed\r\n";
+        assert_eq!(parse_sort_response(data).unwrap(), vec![42, 7]);
+        assert!(parse_sort_response(b"* BYE closing\r\n").is_err());
+    }
+
+    #[test]
+    fn searchable_deduplicates_and_excludes_proton_labels_without_parent() {
+        let listing = |name: &str, attributes: &[&str], delimiter: Option<&str>| MailboxListing {
+            name: name.into(),
+            attributes: attributes.iter().map(|a| a.to_string()).collect(),
+            delimiter: delimiter.map(str::to_string),
+        };
+        let folders = [
+            listing("INBOX", &[], Some("/")),
+            listing("inbox", &[], Some("/")),
+            listing("Archive", &[], Some("/")),
+            listing("Archive", &[], Some("/")),
+            listing("Labels/Important", &[], None),
+            listing("Starred", &["\\Flagged"], Some("/")),
+        ];
+        assert_eq!(searchable(&folders, true), ["INBOX", "Archive"]);
+    }
+
+    fn scripted_search_session<F>(
+        caps: &str,
+        handler: F,
+    ) -> (ImapSession, std::thread::JoinHandle<()>)
+    where
+        F: FnOnce(&mut std::io::BufReader<std::net::TcpStream>, &mut std::net::TcpStream)
+            + Send
+            + 'static,
+    {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let caps = caps.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+
+            stream.write_all(b"* OK ready\r\n").unwrap();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            writeln!(stream, "{tag} OK logged in\r").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            write!(stream, "* CAPABILITY {caps}\r\n{tag} OK caps\r\n").unwrap();
+
+            handler(&mut reader, &mut stream);
+        });
+        let session = crate::connection::connect("127.0.0.1", port, false, "u", "p").unwrap();
+        (session, handle)
+    }
+
+    #[test]
+    fn try_uid_sort_propagates_transport_errors_and_falls_back_on_rejection() {
+        use std::io::{BufRead, Write};
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1 SORT", |reader, _stream| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            // Drop socket without sending tagged response -> transport error.
+        });
+        assert!(try_uid_sort(&mut session, "ALL").is_err());
+        server.join().unwrap();
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1 SORT", |reader, stream| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap();
+            writeln!(stream, "{tag} NO SORT disabled\r").unwrap();
+        });
+        assert_eq!(try_uid_sort(&mut session, "ALL").unwrap(), None);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn single_folder_sort_backfills_vanished_uids_and_sets_folder_and_first_headers() {
+        use std::io::{BufRead, Write};
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1 SORT", |reader, stream| {
+            let mut read_cmd = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let tag = line.split_whitespace().next().unwrap().to_string();
+                (tag, line)
+            };
+
+            // LIST "" *
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("LIST"));
+            write!(stream, "* LIST () \"/\" INBOX\r\n{tag} OK list\r\n").unwrap();
+
+            // EXAMINE "INBOX"
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("EXAMINE"));
+            write!(
+                stream,
+                "* 3 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+
+            // UID SORT -> returns 30, 20, 10 (30 will be vanished)
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("UID SORT"));
+            write!(stream, "* SORT 30 20 10\r\n{tag} OK sort\r\n").unwrap();
+
+            // First FETCH batch: 20,30 -> unsolicited flags-only for 20, real header for 20 (with duplicate Subject/From), 30 missing
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("UID FETCH 20,30"));
+            let hdr20 = b"From: First <first@example.com>\r\nFrom: Second <second@example.com>\r\nSubject: First Subject\r\nSubject: Second Subject\r\nDate: Mon, 1 Apr 2026 10:00:00 +0000\r\n\r\n";
+            write!(
+                stream,
+                "* 1 FETCH (UID 20 FLAGS ())\r\n* 2 FETCH (UID 20 FLAGS (\\Seen) RFC822.SIZE 100 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                hdr20.len()
+            )
+            .unwrap();
+            stream.write_all(hdr20).unwrap();
+            write!(stream, ")\r\n{tag} OK fetch1\r\n").unwrap();
+
+            // Backfill FETCH batch: 10
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("UID FETCH 10"));
+            let hdr10 = b"From: Ten <ten@example.com>\r\nSubject: Tenth\r\nDate: Mon, 1 Apr 2026 09:00:00 +0000\r\n\r\n";
+            write!(
+                stream,
+                "* 3 FETCH (UID 10 FLAGS () RFC822.SIZE 50 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                hdr10.len()
+            )
+            .unwrap();
+            stream.write_all(hdr10).unwrap();
+            write!(stream, ")\r\n{tag} OK fetch2\r\n").unwrap();
+        });
+
+        let mut criteria = SearchCriteria {
+            limit: Some(2),
+            ..default_test_criteria()
+        };
+        let rows = search(&mut session, &mut criteria).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.uid).collect::<Vec<_>>(),
+            [20, 10],
+            "vanished UID 30 should be backfilled with UID 10"
+        );
+        assert_eq!(rows[0].folder.as_deref(), Some("INBOX"));
+        assert_eq!(rows[0].from, "First <first@example.com>");
+        assert_eq!(rows[0].subject, "First Subject");
+        assert_eq!(rows[1].folder.as_deref(), Some("INBOX"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn row_fetch_skips_unsolicited_headerless_fetch() {
+        use std::io::{BufRead, Write};
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1", |reader, stream| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            write!(
+                stream,
+                "* 1 FETCH (UID 5 FLAGS (\\Seen))\r\n{tag} OK fetch\r\n"
+            )
+            .unwrap();
+        });
+
+        let rf = RowFetch {
+            folder: "INBOX",
+            uid_validity: Some(1),
+        };
+        let map = rf.fetch(&mut session, &[5]).unwrap();
+        assert!(map.is_empty(), "flags-only FETCH must not create blank row");
+        server.join().unwrap();
     }
 }

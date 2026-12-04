@@ -319,6 +319,8 @@ pub fn export_messages(
         }
     }
 
+    crate::delete::report_vanished(planned.len(), exported + skipped + conflicts);
+
     if conflicts > 0 {
         bail!(
             "{conflicts} existing export file(s) hold a different message and were left \

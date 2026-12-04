@@ -1,8 +1,10 @@
 use crate::attachment;
 use anyhow::{anyhow, Context, Result};
-use mailparse::MailHeaderMap;
+use mailparse::{DispositionType, MailHeaderMap};
 use serde::Serialize;
 use std::collections::HashMap;
+
+const MAX_RFC822_DEPTH: usize = 8;
 
 use crate::connection::ImapSession;
 use crate::display::{
@@ -91,7 +93,7 @@ pub fn print_messages_with_bodies(
         let key = message_key(msg, default_folders);
 
         if let Some(raw) = bodies.get(&key) {
-            print_message(raw);
+            print_message(raw, msg.account.as_deref(), &key.1, msg.uid);
         } else {
             let account = msg
                 .account
@@ -148,6 +150,7 @@ pub fn render_messages_json(
         let parsed = mailparse::parse_mail(raw)
             .with_context(|| format!("Failed to parse message UID {}", msg.uid))?;
         let header = |name: &str| parsed.headers.get_first_value(name).unwrap_or_default();
+        let join_headers = |name: &str| parsed.headers.get_all_values(name).join(", ");
         rendered.push(ReadMessageJson {
             account: msg.account.as_deref(),
             folder: key.1,
@@ -156,8 +159,8 @@ pub fn render_messages_json(
             in_reply_to: &msg.in_reply_to,
             references: &msg.references,
             from: header("From"),
-            to: header("To"),
-            cc: header("Cc"),
+            to: join_headers("To"),
+            cc: join_headers("Cc"),
             date: header("Date"),
             timestamp: msg.timestamp,
             subject: header("Subject"),
@@ -188,7 +191,21 @@ pub fn message_key(
     (msg.account.clone(), folder, msg.uid)
 }
 
-fn print_message(raw: &[u8]) {
+fn context_header_lines(account: Option<&str>, folder: &str, uid: u32) -> Vec<String> {
+    let mut lines = Vec::with_capacity(3);
+    if let Some(account) = account {
+        lines.push(format!("Account: {}", sanitize_terminal_field(account)));
+    }
+    lines.push(format!("Folder:  {}", sanitize_folder_name(folder)));
+    lines.push(format!("UID:     {uid}"));
+    lines
+}
+
+fn print_message(raw: &[u8], account: Option<&str>, folder: &str, uid: u32) {
+    for line in context_header_lines(account, folder, uid) {
+        println!("{line}");
+    }
+
     let parsed = match mailparse::parse_mail(raw) {
         Ok(m) => m,
         Err(e) => {
@@ -211,10 +228,14 @@ fn print_message(raw: &[u8]) {
         }
         String::new()
     };
+    let join_header = |name: &str| -> String {
+        let values = parsed.headers.get_all_values(name);
+        sanitize_terminal_field(&values.join(", "))
+    };
 
     let from = get_header("From");
-    let to = get_header("To");
-    let cc = get_header("Cc");
+    let to = join_header("To");
+    let cc = join_header("Cc");
     let date = get_header("Date");
     let subject = get_header("Subject");
 
@@ -282,18 +303,34 @@ enum Representation {
     Html,
 }
 
-fn body_representation(part: &mailparse::ParsedMail<'_>) -> Option<Representation> {
+fn body_representation_at(
+    part: &mailparse::ParsedMail<'_>,
+    depth: usize,
+) -> Option<Representation> {
+    let mime = part.ctype.mimetype.to_ascii_lowercase();
+    if mime == "message/rfc822" {
+        if depth >= MAX_RFC822_DEPTH
+            || part.get_content_disposition().disposition == DispositionType::Attachment
+        {
+            return None;
+        }
+        let raw = part.get_body_raw().ok()?;
+        let inner = mailparse::parse_mail(&raw).ok()?;
+        return body_representation_at(&inner, depth + 1);
+    }
     if attachment::is_attachment(part) {
         return None;
     }
-    match part.ctype.mimetype.to_ascii_lowercase().as_str() {
+    match mime.as_str() {
         "text/plain" => Some(Representation::Plain),
         "text/html" => Some(Representation::Html),
-        "multipart/related" => related_root(part).and_then(body_representation),
+        "multipart/related" => {
+            related_root(part).and_then(|root| body_representation_at(root, depth))
+        }
         "multipart/alternative" => {
             let mut preferred = None;
             for child in &part.subparts {
-                match body_representation(child) {
+                match body_representation_at(child, depth) {
                     Some(Representation::Plain) => preferred = Some(Representation::Plain),
                     Some(Representation::Html) if preferred.is_none() => {
                         preferred = Some(Representation::Html);
@@ -306,7 +343,7 @@ fn body_representation(part: &mailparse::ParsedMail<'_>) -> Option<Representatio
         mime if mime.starts_with("multipart/") => {
             let mut representation = None;
             for child in &part.subparts {
-                match body_representation(child) {
+                match body_representation_at(child, depth) {
                     Some(Representation::Plain) => return Some(Representation::Plain),
                     Some(Representation::Html) => representation = Some(Representation::Html),
                     None => {}
@@ -336,10 +373,56 @@ fn related_root<'a>(part: &'a mailparse::ParsedMail<'_>) -> Option<&'a mailparse
 }
 
 fn collect_body_text(part: &mailparse::ParsedMail<'_>, mode: BodyMode) -> Result<Option<String>> {
+    collect_body_text_at(part, mode, 0)
+}
+
+fn collect_body_text_at(
+    part: &mailparse::ParsedMail<'_>,
+    mode: BodyMode,
+    depth: usize,
+) -> Result<Option<String>> {
+    let mime = part.ctype.mimetype.to_ascii_lowercase();
+    if mime == "message/rfc822" {
+        if depth >= MAX_RFC822_DEPTH
+            || part.get_content_disposition().disposition == DispositionType::Attachment
+        {
+            return Ok(None);
+        }
+        let raw = match mode {
+            BodyMode::Display => match part.get_body_raw() {
+                Ok(raw) => raw,
+                Err(error) => {
+                    eprintln!(
+                        "Warning: failed to decode message/rfc822 part: {}",
+                        sanitize_terminal_field(&error.to_string())
+                    );
+                    return Ok(None);
+                }
+            },
+            BodyMode::Strict => part
+                .get_body_raw()
+                .context("Failed to decode message/rfc822 part")?,
+        };
+        let inner = match mode {
+            BodyMode::Display => match mailparse::parse_mail(&raw) {
+                Ok(inner) => inner,
+                Err(error) => {
+                    eprintln!(
+                        "Warning: failed to parse message/rfc822 part: {}",
+                        sanitize_terminal_field(&error.to_string())
+                    );
+                    return Ok(None);
+                }
+            },
+            BodyMode::Strict => {
+                mailparse::parse_mail(&raw).context("Failed to parse message/rfc822 part")?
+            }
+        };
+        return collect_body_text_at(&inner, mode, depth + 1);
+    }
     if attachment::is_attachment(part) {
         return Ok(None);
     }
-    let mime = part.ctype.mimetype.to_ascii_lowercase();
     match mime.as_str() {
         "text/plain" | "text/html" => {
             let text = match mode {
@@ -369,27 +452,37 @@ fn collect_body_text(part: &mailparse::ParsedMail<'_>, mode: BodyMode) -> Result
             Ok(Some(converted))
         }
         "multipart/related" => related_root(part)
-            .map(|root| collect_body_text(root, mode))
+            .map(|root| collect_body_text_at(root, mode, depth))
             .unwrap_or(Ok(None)),
         "multipart/alternative" => {
             let mut plain = None;
             let mut html = None;
             for child in &part.subparts {
-                match body_representation(child) {
+                match body_representation_at(child, depth) {
                     Some(Representation::Plain) => plain = Some(child),
                     Some(Representation::Html) => html = Some(child),
                     None => {}
                 }
             }
-            match plain.or(html) {
-                Some(child) => collect_body_text(child, mode),
+            if let Some(plain_child) = plain {
+                let text = collect_body_text_at(plain_child, mode, depth)?;
+                if text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                    return Ok(text);
+                }
+                if let Some(html_child) = html {
+                    return collect_body_text_at(html_child, mode, depth);
+                }
+                return Ok(text);
+            }
+            match html {
+                Some(child) => collect_body_text_at(child, mode, depth),
                 None => Ok(None),
             }
         }
         mime if mime.starts_with("multipart/") => {
             let mut combined: Option<String> = None;
             for child in &part.subparts {
-                if let Some(text) = collect_body_text(child, mode)? {
+                if let Some(text) = collect_body_text_at(child, mode, depth)? {
                     if text.trim_end_matches(['\r', '\n']).is_empty() {
                         continue;
                     }
@@ -820,5 +913,87 @@ hidden text";
         assert!(text.is_empty());
         assert_eq!(attachments, ["unnamed"]);
         assert_eq!(decoded_text_body(&parsed).unwrap(), None);
+    }
+
+    #[test]
+    fn alternative_falls_back_to_html_when_plain_is_whitespace_only() {
+        let raw = b"Content-Type: multipart/alternative; boundary=alt\r\n\r\n\
+--alt\r\nContent-Type: text/plain\r\n\r\n   \r\n\t\r\n\
+--alt\r\nContent-Type: text/html\r\n\r\n<p>Real HTML body</p>\r\n\
+--alt--";
+        let parsed = mailparse::parse_mail(raw).unwrap();
+        let strict = decoded_text_body(&parsed).unwrap().unwrap();
+        assert!(strict.contains("Real HTML body"), "{strict}");
+        assert!(display_text_body(&parsed).contains("Real HTML body"));
+    }
+
+    #[test]
+    fn alternative_whitespace_fallback_still_propagates_strict_plain_decode_error() {
+        let raw = b"Content-Type: multipart/alternative; boundary=alt\r\n\r\n\
+--alt\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\n%%%\r\n\
+--alt\r\nContent-Type: text/html\r\n\r\n<p>HTML</p>\r\n\
+--alt--";
+        let parsed = mailparse::parse_mail(raw).unwrap();
+        assert!(decoded_text_body(&parsed).is_err());
+    }
+
+    #[test]
+    fn encapsulated_rfc822_is_inspected_recursively_with_depth_bound() {
+        let inner = b"From: inner@example.com\r\nSubject: Inner\r\nContent-Type: text/plain\r\n\r\nForwarded body";
+        let raw = format!(
+            "Content-Type: multipart/mixed; boundary=m\r\n\r\n\
+--m\r\nContent-Type: text/plain\r\n\r\nCover note\r\n\
+--m\r\nContent-Type: message/rfc822\r\n\r\n{}\r\n--m--",
+            std::str::from_utf8(inner).unwrap()
+        );
+        let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+        let body = decoded_text_body(&parsed).unwrap().unwrap();
+        assert!(body.contains("Cover note"), "{body}");
+        assert!(body.contains("Forwarded body"), "{body}");
+
+        // Build depth > MAX_RFC822_DEPTH (9 nested message/rfc822 wrappers)
+        let mut deep = b"Content-Type: text/plain\r\n\r\nToo deep".to_vec();
+        for _ in 0..=MAX_RFC822_DEPTH {
+            let mut outer = b"Content-Type: message/rfc822\r\n\r\n".to_vec();
+            outer.extend_from_slice(&deep);
+            deep = outer;
+        }
+        let parsed_deep = mailparse::parse_mail(&deep).unwrap();
+        assert_eq!(decoded_text_body(&parsed_deep).unwrap(), None);
+    }
+
+    #[test]
+    fn json_joins_multiple_to_and_cc_headers() {
+        let raw = b"From: alice@example.com\r\n\
+To: bob@example.com\r\n\
+To: carol@example.com\r\n\
+Cc: dave@example.com\r\n\
+Cc: erin@example.com\r\n\
+Subject: Multi\r\n\r\nHi";
+        let mut defaults = DefaultFolderMap::new();
+        defaults.insert(Some("work".to_string()), "INBOX".to_string());
+        let mut bodies = MessageBodyMap::new();
+        bodies.insert(
+            (Some("work".to_string()), "INBOX".to_string(), 42),
+            raw.to_vec(),
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&render_messages_json(&[row(None)], &defaults, &bodies).unwrap())
+                .unwrap();
+        assert_eq!(json[0]["to"], "bob@example.com, carol@example.com");
+        assert_eq!(json[0]["cc"], "dave@example.com, erin@example.com");
+    }
+
+    #[test]
+    fn context_header_lines_sanitize_account_and_decode_folder() {
+        let lines = context_header_lines(Some("work\u{1b}[31m"), "Messages envoy&AOk-s", 42);
+        assert_eq!(
+            lines,
+            ["Account: work", "Folder:  Messages envoyés", "UID:     42"]
+        );
+        assert_eq!(
+            context_header_lines(None, "INBOX", 7),
+            ["Folder:  INBOX", "UID:     7"]
+        );
     }
 }

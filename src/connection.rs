@@ -3,8 +3,9 @@ use crate::search;
 use anyhow::{Context, Result};
 use imap::Session;
 use std::collections::{HashMap, HashSet};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub type PlainSession = Session<TcpStream>;
@@ -12,15 +13,177 @@ pub type TlsSession = Session<native_tls::TlsStream<TcpStream>>;
 
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const LITERAL_MINUS_MAX: usize = 4096;
+
+struct TransportState<S> {
+    stream: S,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    recording_tag: bool,
+    recorded_tag: Vec<u8>,
+}
+
+impl<S: Read> TransportState<S> {
+    fn fill_if_empty(&mut self) -> io::Result<()> {
+        if self.read_pos < self.read_buf.len() {
+            return Ok(());
+        }
+        self.read_buf.clear();
+        self.read_pos = 0;
+        let mut chunk = [0_u8; 8192];
+        let n = self.stream.read(&mut chunk)?;
+        self.read_buf.extend_from_slice(&chunk[..n]);
+        Ok(())
+    }
+
+    fn read_line(&mut self, into: &mut Vec<u8>) -> io::Result<usize> {
+        let mut total = 0;
+        loop {
+            self.fill_if_empty()?;
+            if self.read_pos >= self.read_buf.len() {
+                return Ok(total);
+            }
+            let available = &self.read_buf[self.read_pos..];
+            if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+                let take = nl + 1;
+                into.extend_from_slice(&available[..take]);
+                self.read_pos += take;
+                total += take;
+                if self.read_pos >= self.read_buf.len() {
+                    self.read_buf.clear();
+                    self.read_pos = 0;
+                }
+                return Ok(total);
+            }
+            into.extend_from_slice(available);
+            total += available.len();
+            self.read_buf.clear();
+            self.read_pos = 0;
+        }
+    }
+}
+
+/// Shared buffered stream wrapper that returns at most one LF-terminated line
+/// per `Read::read` call so `imap::Session`'s internal `BufStream` never
+/// buffers past a response line boundary, letting `ImapSession` run raw
+/// continuation exchanges (like `APPEND`) on the same connection in sync.
+struct SharedTransport<S> {
+    state: Arc<Mutex<TransportState<S>>>,
+}
+
+impl<S> Clone for SharedTransport<S> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<S> SharedTransport<S> {
+    fn new(stream: S) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(TransportState {
+                stream,
+                read_buf: Vec::new(),
+                read_pos: 0,
+                recording_tag: false,
+                recorded_tag: Vec::new(),
+            })),
+        }
+    }
+
+    fn begin_tag_capture(&self) {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.recorded_tag.clear();
+        state.recording_tag = true;
+    }
+
+    fn take_captured_tag(&self) -> String {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.recording_tag = false;
+        let bytes = std::mem::take(&mut state.recorded_tag);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl<S: Read> SharedTransport<S> {
+    fn read_line(&self, into: &mut Vec<u8>) -> io::Result<usize> {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.read_line(into)
+    }
+}
+
+impl<S: Write> SharedTransport<S> {
+    fn write_all_and_flush(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.stream.write_all(bytes)?;
+        state.stream.write_all(b"\r\n")?;
+        state.stream.flush()
+    }
+}
+
+impl<S: Read> Read for SharedTransport<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.fill_if_empty()?;
+        if state.read_pos >= state.read_buf.len() {
+            return Ok(0);
+        }
+        let available = &state.read_buf[state.read_pos..];
+        let limit = match available.iter().position(|&b| b == b'\n') {
+            Some(nl) => (nl + 1).min(buf.len()),
+            None => available.len().min(buf.len()),
+        };
+        buf[..limit].copy_from_slice(&available[..limit]);
+        state.read_pos += limit;
+        if state.read_pos >= state.read_buf.len() {
+            state.read_buf.clear();
+            state.read_pos = 0;
+        }
+        Ok(limit)
+    }
+}
+
+impl<S: Write> Write for SharedTransport<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        if state.recording_tag {
+            for &byte in buf {
+                if byte == b' ' || byte == b'\r' || byte == b'\n' {
+                    state.recording_tag = false;
+                    break;
+                }
+                state.recorded_tag.push(byte);
+            }
+        }
+        state.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.stream.flush()
+    }
+}
+
+type SharedPlainSession = Session<SharedTransport<TcpStream>>;
+type SharedTlsSession = Session<SharedTransport<native_tls::TlsStream<TcpStream>>>;
 
 enum Inner {
-    Plain(PlainSession),
-    Tls(TlsSession),
+    Plain(SharedPlainSession, SharedTransport<TcpStream>),
+    Tls(
+        SharedTlsSession,
+        SharedTransport<native_tls::TlsStream<TcpStream>>,
+    ),
 }
 
 pub struct ImapSession {
     inner: Inner,
     capabilities: HashSet<String>,
+    /// Whether `ENABLE UTF8=ACCEPT` succeeded after login (RFC 6855).
+    utf8_enabled: bool,
     /// The server greeted as Proton Mail Bridge, whose `Labels/...` folders
     /// and `Starred` are views of messages that also sit in exactly one
     /// regular folder.
@@ -35,24 +198,68 @@ impl ImapSession {
         parse_list_response(&data)
     }
 
+    fn can_send_non_sync_literal(&self, len: usize) -> bool {
+        self.has_capability("LITERAL+")
+            || (self.has_capability("LITERAL-") && len <= LITERAL_MINUS_MAX)
+    }
+
+    fn format_mailbox_arg(&self, mailbox: &str) -> Result<String> {
+        search::validate_folder_name(mailbox)?;
+        if !mailbox.is_ascii()
+            && !self.utf8_enabled
+            && self.can_send_non_sync_literal(mailbox.len())
+        {
+            Ok(format!("{{{}+}}\r\n{mailbox}", mailbox.len()))
+        } else {
+            Ok(format!("\"{}\"", escape_mailbox_name(mailbox)?))
+        }
+    }
+
+    fn use_mailbox_literal(&self, mailbox: &str) -> bool {
+        !mailbox.is_ascii() && !self.utf8_enabled && self.can_send_non_sync_literal(mailbox.len())
+    }
+
     pub fn create(&mut self, mailbox: &str) -> imap::error::Result<()> {
+        validate_mailbox_arg(mailbox)?;
+        if self.use_mailbox_literal(mailbox) {
+            let cmd = format!("CREATE {{{}+}}\r\n{mailbox}", mailbox.len());
+            return self.run_command_and_read_response(&cmd).map(|_| ());
+        }
         match &mut self.inner {
-            Inner::Plain(s) => s.create(mailbox),
-            Inner::Tls(s) => s.create(mailbox),
+            Inner::Plain(s, _) => s.create(mailbox),
+            Inner::Tls(s, _) => s.create(mailbox),
         }
     }
 
     pub fn select(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
+        validate_mailbox_arg(mailbox)?;
+        if self.use_mailbox_literal(mailbox) {
+            let cmd = format!("SELECT {{{}+}}\r\n{mailbox}", mailbox.len());
+            let (data, _) = match &mut self.inner {
+                Inner::Plain(s, _) => s.run(&cmd),
+                Inner::Tls(s, _) => s.run(&cmd),
+            }?;
+            return parse_mailbox_response(&data);
+        }
         match &mut self.inner {
-            Inner::Plain(s) => s.select(mailbox),
-            Inner::Tls(s) => s.select(mailbox),
+            Inner::Plain(s, _) => s.select(mailbox),
+            Inner::Tls(s, _) => s.select(mailbox),
         }
     }
 
     pub fn examine(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
+        validate_mailbox_arg(mailbox)?;
+        if self.use_mailbox_literal(mailbox) {
+            let cmd = format!("EXAMINE {{{}+}}\r\n{mailbox}", mailbox.len());
+            let (data, _) = match &mut self.inner {
+                Inner::Plain(s, _) => s.run(&cmd),
+                Inner::Tls(s, _) => s.run(&cmd),
+            }?;
+            return parse_mailbox_response(&data);
+        }
         match &mut self.inner {
-            Inner::Plain(s) => s.examine(mailbox),
-            Inner::Tls(s) => s.examine(mailbox),
+            Inner::Plain(s, _) => s.examine(mailbox),
+            Inner::Tls(s, _) => s.examine(mailbox),
         }
     }
 
@@ -67,8 +274,8 @@ impl ImapSession {
             std::borrow::Cow::Owned(format!("CHARSET UTF-8 {query}"))
         };
         let uids = match &mut self.inner {
-            Inner::Plain(s) => s.uid_search(command.as_ref()),
-            Inner::Tls(s) => s.uid_search(command.as_ref()),
+            Inner::Plain(s, _) => s.uid_search(command.as_ref()),
+            Inner::Tls(s, _) => s.uid_search(command.as_ref()),
         }?;
         Ok(uids)
     }
@@ -79,36 +286,41 @@ impl ImapSession {
         query: &str,
     ) -> imap::error::Result<imap::types::Fetches> {
         match &mut self.inner {
-            Inner::Plain(s) => s.uid_fetch(uid_set, query),
-            Inner::Tls(s) => s.uid_fetch(uid_set, query),
+            Inner::Plain(s, _) => s.uid_fetch(uid_set, query),
+            Inner::Tls(s, _) => s.uid_fetch(uid_set, query),
         }
     }
 
     pub fn uid_mv(&mut self, uid_set: &str, dest: &str) -> imap::error::Result<()> {
+        validate_mailbox_arg(dest)?;
+        if self.use_mailbox_literal(dest) {
+            let cmd = format!("UID MOVE {uid_set} {{{}+}}\r\n{dest}", dest.len());
+            return self.run_command_and_read_response(&cmd).map(|_| ());
+        }
         match &mut self.inner {
-            Inner::Plain(s) => s.uid_mv(uid_set, dest),
-            Inner::Tls(s) => s.uid_mv(uid_set, dest),
+            Inner::Plain(s, _) => s.uid_mv(uid_set, dest),
+            Inner::Tls(s, _) => s.uid_mv(uid_set, dest),
         }
     }
 
-    /// UID COPY with the destination sent as an escaped quoted string (the
-    /// dependency passes this argument through verbatim).
+    /// UID COPY with the destination sent as a literal (for non-ASCII names
+    /// when LITERAL+/LITERAL- permits) or an escaped quoted string.
     pub fn uid_copy(&mut self, uid_set: &str, dest: &str) -> Result<()> {
-        let mailbox = format!("\"{}\"", escape_mailbox_name(dest)?);
+        let mailbox = self.format_mailbox_arg(dest)?;
         match &mut self.inner {
-            Inner::Plain(s) => s.uid_copy(uid_set, &mailbox)?,
-            Inner::Tls(s) => s.uid_copy(uid_set, &mailbox)?,
+            Inner::Plain(s, _) => s.uid_copy(uid_set, &mailbox)?,
+            Inner::Tls(s, _) => s.uid_copy(uid_set, &mailbox)?,
         }
         Ok(())
     }
 
     pub fn uid_store(&mut self, uid_set: &str, query: &str) -> imap::error::Result<()> {
         match &mut self.inner {
-            Inner::Plain(s) => {
+            Inner::Plain(s, _) => {
                 s.uid_store(uid_set, query)?;
                 Ok(())
             }
-            Inner::Tls(s) => {
+            Inner::Tls(s, _) => {
                 s.uid_store(uid_set, query)?;
                 Ok(())
             }
@@ -118,11 +330,11 @@ impl ImapSession {
     /// Expunge only the given UIDs (RFC 4315 UID EXPUNGE).
     pub fn uid_expunge(&mut self, uid_set: &str) -> imap::error::Result<()> {
         match &mut self.inner {
-            Inner::Plain(s) => {
+            Inner::Plain(s, _) => {
                 s.uid_expunge(uid_set)?;
                 Ok(())
             }
-            Inner::Tls(s) => {
+            Inner::Tls(s, _) => {
                 s.uid_expunge(uid_set)?;
                 Ok(())
             }
@@ -132,10 +344,8 @@ impl ImapSession {
     /// Message, unseen, and recent counts for one mailbox. Counts the server
     /// omits stay `None`.
     pub fn status_counts(&mut self, mailbox: &str) -> Result<MailboxCounts> {
-        let command = format!(
-            "STATUS \"{}\" (MESSAGES UNSEEN RECENT)",
-            escape_mailbox_name(mailbox)?
-        );
+        let arg = self.format_mailbox_arg(mailbox)?;
+        let command = format!("STATUS {arg} (MESSAGES UNSEEN RECENT)");
         let data = self.run_command_and_read_response(&command)?;
         parse_status_response(&data)
     }
@@ -175,16 +385,17 @@ impl ImapSession {
         &mut self,
         mailbox: &str,
     ) -> imap::error::Result<imap::types::QuotaRootResponse> {
+        validate_mailbox_arg(mailbox)?;
         match &mut self.inner {
-            Inner::Plain(s) => s.get_quota_root(mailbox),
-            Inner::Tls(s) => s.get_quota_root(mailbox),
+            Inner::Plain(s, _) => s.get_quota_root(mailbox),
+            Inner::Tls(s, _) => s.get_quota_root(mailbox),
         }
     }
 
     pub fn logout(&mut self) -> imap::error::Result<()> {
         match &mut self.inner {
-            Inner::Plain(s) => s.logout(),
-            Inner::Tls(s) => s.logout(),
+            Inner::Plain(s, _) => s.logout(),
+            Inner::Tls(s, _) => s.logout(),
         }
     }
 
@@ -194,8 +405,8 @@ impl ImapSession {
 
     pub fn run_command_and_read_response(&mut self, command: &str) -> imap::error::Result<Vec<u8>> {
         match &mut self.inner {
-            Inner::Plain(s) => s.run_command_and_read_response(command),
-            Inner::Tls(s) => s.run_command_and_read_response(command),
+            Inner::Plain(s, _) => s.run_command_and_read_response(command),
+            Inner::Tls(s, _) => s.run_command_and_read_response(command),
         }
     }
 
@@ -226,6 +437,185 @@ impl ImapSession {
     }
 }
 
+fn append_over_transport<S: Read + Write>(
+    session: &mut Session<SharedTransport<S>>,
+    transport: &SharedTransport<S>,
+    mailbox_arg: &str,
+    bytes: &[u8],
+) -> AppendAttempt {
+    let command = format!("APPEND {mailbox_arg} (\\Draft) {{{}}}", bytes.len());
+    transport.begin_tag_capture();
+    if session.run_command(&command).is_err() {
+        let _ = transport.take_captured_tag();
+        return AppendAttempt::Indeterminate;
+    }
+    let tag = transport.take_captured_tag();
+    if tag.is_empty() {
+        return AppendAttempt::Indeterminate;
+    }
+
+    // Drain any unilateral untagged responses until `+` continuation, tagged
+    // `NO`/`BAD`, `* BYE`, or I/O failure.
+    let mut pre_buf = Vec::new();
+    loop {
+        if pre_buf.is_empty() {
+            match transport.read_line(&mut pre_buf) {
+                Ok(0) | Err(_) => return AppendAttempt::Indeterminate,
+                Ok(_) => {}
+            }
+        }
+        match imap_proto::parser::parse_response(&pre_buf) {
+            Ok((_, imap_proto::Response::Continue { .. })) => break,
+            Ok((
+                _,
+                imap_proto::Response::Done {
+                    tag: resp_tag,
+                    status,
+                    ..
+                },
+            )) if resp_tag.as_bytes() == tag.as_bytes() => {
+                return match status {
+                    imap_proto::Status::No | imap_proto::Status::Bad | imap_proto::Status::Ok => {
+                        AppendAttempt::PreLiteralFailure
+                    }
+                    _ => AppendAttempt::Indeterminate,
+                };
+            }
+            Ok((
+                _,
+                imap_proto::Response::Data {
+                    status: imap_proto::Status::Bye,
+                    ..
+                },
+            )) => return AppendAttempt::Indeterminate,
+            Ok((rest, _)) => {
+                pre_buf = rest.to_vec();
+            }
+            Err(err) if is_nom_incomplete(&err) => match transport.read_line(&mut pre_buf) {
+                Ok(0) | Err(_) => return AppendAttempt::Indeterminate,
+                Ok(_) => {}
+            },
+            Err(_) => {
+                if pre_buf.starts_with(b"+") {
+                    break;
+                }
+                return AppendAttempt::Indeterminate;
+            }
+        }
+    }
+
+    if transport.write_all_and_flush(bytes).is_err() {
+        return AppendAttempt::Indeterminate;
+    }
+
+    let mut post_buf = Vec::new();
+    loop {
+        if post_buf.is_empty() {
+            match transport.read_line(&mut post_buf) {
+                Ok(0) | Err(_) => return AppendAttempt::Indeterminate,
+                Ok(_) => {}
+            }
+        }
+        match imap_proto::parser::parse_response(&post_buf) {
+            Ok((
+                _,
+                imap_proto::Response::Done {
+                    tag: resp_tag,
+                    status,
+                    code,
+                    ..
+                },
+            )) if resp_tag.as_bytes() == tag.as_bytes() => {
+                return match status {
+                    imap_proto::Status::Ok => {
+                        let uids = match code {
+                            Some(imap_proto::ResponseCode::AppendUid(_, uids)) => Some(uids),
+                            _ => None,
+                        };
+                        match single_append_uid(uids.as_deref()) {
+                            Ok(uid) => AppendAttempt::Saved { uid },
+                            Err(()) => AppendAttempt::SavedWithInvalidUidSet,
+                        }
+                    }
+                    imap_proto::Status::No | imap_proto::Status::Bad => AppendAttempt::Rejected,
+                    _ => AppendAttempt::Indeterminate,
+                };
+            }
+            Ok((
+                _,
+                imap_proto::Response::Data {
+                    status: imap_proto::Status::Bye,
+                    ..
+                },
+            )) => return AppendAttempt::Indeterminate,
+            Ok((rest, _)) => {
+                post_buf = rest.to_vec();
+            }
+            Err(err) if is_nom_incomplete(&err) => match transport.read_line(&mut post_buf) {
+                Ok(0) | Err(_) => return AppendAttempt::Indeterminate,
+                Ok(_) => {}
+            },
+            Err(_) => return AppendAttempt::Indeterminate,
+        }
+    }
+}
+
+fn is_nom_incomplete(err: &impl std::fmt::Debug) -> bool {
+    format!("{err:?}").starts_with("Incomplete(")
+}
+
+fn parse_mailbox_response(data: &[u8]) -> imap::error::Result<imap::types::Mailbox> {
+    let mut mailbox = imap::types::Mailbox::default();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let (remaining, response) = imap_proto::parser::parse_response(rest).map_err(|_| {
+            imap::error::Error::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid mailbox response",
+            ))
+        })?;
+        match response {
+            imap_proto::Response::Done {
+                code: Some(imap_proto::ResponseCode::ReadOnly),
+                ..
+            } => {
+                mailbox.is_read_only = true;
+            }
+            imap_proto::Response::Data { code, .. } => match code {
+                Some(imap_proto::ResponseCode::HighestModSeq(seq)) => {
+                    mailbox.highest_mod_seq = Some(seq);
+                }
+                Some(imap_proto::ResponseCode::UidValidity(uid)) => {
+                    mailbox.uid_validity = Some(uid);
+                }
+                Some(imap_proto::ResponseCode::UidNext(unext)) => {
+                    mailbox.uid_next = Some(unext);
+                }
+                Some(imap_proto::ResponseCode::Unseen(n)) => {
+                    mailbox.unseen = Some(n);
+                }
+                Some(imap_proto::ResponseCode::PermanentFlags(flags)) => {
+                    mailbox
+                        .permanent_flags
+                        .extend(imap::types::Flag::from_strs(flags));
+                }
+                _ => {}
+            },
+            imap_proto::Response::MailboxData(datum) => match datum {
+                imap_proto::MailboxDatum::Exists(e) => mailbox.exists = e,
+                imap_proto::MailboxDatum::Recent(r) => mailbox.recent = r,
+                imap_proto::MailboxDatum::Flags(flags) => {
+                    mailbox.flags.extend(imap::types::Flag::from_strs(flags));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        rest = remaining;
+    }
+    Ok(mailbox)
+}
+
 impl DraftMailboxSession for ImapSession {
     fn list_mailboxes(&mut self) -> Result<Vec<MailboxListing>> {
         self.list_all()
@@ -233,36 +623,24 @@ impl DraftMailboxSession for ImapSession {
     }
 
     fn append_draft(&mut self, folder: &str, bytes: &[u8]) -> AppendAttempt {
-        let mailbox = match escape_mailbox_name(folder) {
-            Ok(mailbox) => mailbox,
+        let mailbox_arg = match self.format_mailbox_arg(folder) {
+            Ok(arg) => arg,
             Err(_) => return AppendAttempt::PreLiteralFailure,
         };
-        let result = match &mut self.inner {
-            Inner::Plain(session) => session
-                .append(&mailbox, bytes)
-                .flag(imap::types::Flag::Draft)
-                .finish(),
-            Inner::Tls(session) => session
-                .append(&mailbox, bytes)
-                .flag(imap::types::Flag::Draft)
-                .finish(),
-        };
-
-        match result {
-            Ok(appended) => match single_append_uid(appended.uids.as_deref()) {
-                Ok(uid) => AppendAttempt::Saved { uid },
-                Err(()) => AppendAttempt::SavedWithInvalidUidSet,
-            },
-            Err(imap::error::Error::Append) => AppendAttempt::PreLiteralFailure,
-            Err(imap::error::Error::No(_) | imap::error::Error::Bad(_)) => AppendAttempt::Rejected,
-            Err(_) => AppendAttempt::Indeterminate,
+        match &mut self.inner {
+            Inner::Plain(session, transport) => {
+                append_over_transport(session, transport, &mailbox_arg, bytes)
+            }
+            Inner::Tls(session, transport) => {
+                append_over_transport(session, transport, &mailbox_arg, bytes)
+            }
         }
     }
 
     fn select_mailbox(&mut self, folder: &str) -> Result<()> {
-        self.select(folder)
+        self.examine(folder)
             .map(|_| ())
-            .map_err(|_| anyhow::anyhow!("Failed to select the Drafts destination"))
+            .map_err(|_| anyhow::anyhow!("Failed to examine the Drafts destination"))
     }
 
     fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>> {
@@ -306,6 +684,11 @@ fn name_attribute_text(attribute: &imap_proto::NameAttribute<'_>) -> String {
         imap_proto::NameAttribute::Extension(value) => value.to_string(),
         _ => String::new(),
     }
+}
+
+fn validate_mailbox_arg(mailbox: &str) -> imap::error::Result<()> {
+    search::validate_folder_name(mailbox)
+        .map_err(|err| imap::error::Error::Io(io::Error::new(ErrorKind::InvalidInput, err)))
 }
 
 /// Escape a mailbox name for the inside of an IMAP quoted string, rejecting
@@ -367,6 +750,16 @@ fn parse_list_response(data: &[u8]) -> Result<Vec<MailboxListing>> {
         }
         true
     })?;
+    for mailbox in &listed {
+        if mailbox.name.chars().any(char::is_control)
+            || mailbox
+                .delimiter
+                .as_deref()
+                .is_some_and(|delimiter| delimiter.chars().any(char::is_control))
+        {
+            anyhow::bail!("Server listed a mailbox containing control characters");
+        }
+    }
     Ok(listed)
 }
 
@@ -471,12 +864,13 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
             .danger_accept_invalid_hostnames(false)
             .build()
             .context("Failed to create TLS connector")?;
-        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT)
+        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT, false)
             .with_context(|| format!("Failed to connect to {host}:{port}"))?;
         let tls = tls_connector
             .connect(host, tcp)
             .with_context(|| format!("Failed to TLS-connect to {host}:{port}"))?;
-        let mut client = imap::Client::new(tls);
+        let transport = SharedTransport::new(tls);
+        let mut client = imap::Client::new(transport.clone());
         let greeting = client
             .read_greeting()
             .context("Failed to read the IMAP greeting")?;
@@ -484,11 +878,12 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
             .login(user, pass)
             .map_err(|e| e.0)
             .context("IMAP login failed")?;
-        (Inner::Tls(s), greeting)
+        (Inner::Tls(s, transport), greeting)
     } else {
-        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT)
+        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT, true)
             .with_context(|| format!("Failed to connect to {host}:{port}"))?;
-        let mut client = imap::Client::new(tcp);
+        let transport = SharedTransport::new(tcp);
+        let mut client = imap::Client::new(transport.clone());
         let greeting = client
             .read_greeting()
             .context("Failed to read the IMAP greeting")?;
@@ -496,15 +891,15 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
             .login(user, pass)
             .map_err(|e| e.0)
             .context("IMAP login failed")?;
-        (Inner::Plain(s), greeting)
+        (Inner::Plain(s, transport), greeting)
     };
 
     let caps = match &mut session {
-        Inner::Plain(s) => s.capabilities(),
-        Inner::Tls(s) => s.capabilities(),
+        Inner::Plain(s, _) => s.capabilities(),
+        Inner::Tls(s, _) => s.capabilities(),
     }
     .context("Failed to fetch capabilities")?;
-    let capabilities = [
+    let capabilities: HashSet<String> = [
         "SORT",
         "MOVE",
         "QUOTA",
@@ -512,6 +907,8 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
         "LITERAL+",
         "LITERAL-",
         "X-GM-EXT-1",
+        "UTF8=ACCEPT",
+        "ENABLE",
     ]
     .iter()
     .filter(|c| caps.has_str(**c))
@@ -519,11 +916,44 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
     .collect();
     drop(caps);
 
+    let mut utf8_enabled = false;
+    if capabilities.contains("UTF8=ACCEPT") {
+        let enable_result = match &mut session {
+            Inner::Plain(s, _) => s.run_command_and_read_response("ENABLE UTF8=ACCEPT"),
+            Inner::Tls(s, _) => s.run_command_and_read_response("ENABLE UTF8=ACCEPT"),
+        };
+        match enable_result {
+            Ok(data) => {
+                utf8_enabled = parse_enabled_utf8(&data)?;
+            }
+            Err(imap::error::Error::No(_) | imap::error::Error::Bad(_)) => {}
+            Err(error) => return Err(error).context("Failed to enable UTF8=ACCEPT"),
+        }
+    }
+
     Ok(ImapSession {
         inner: session,
         capabilities,
+        utf8_enabled,
         proton_bridge: is_proton_bridge_greeting(&greeting),
     })
+}
+
+fn parse_enabled_utf8(data: &[u8]) -> Result<bool> {
+    let mut enabled = false;
+    parse_responses(data, |_, response| {
+        if let imap_proto::Response::Capabilities(caps) = response {
+            if caps.iter().any(|cap| match cap {
+                imap_proto::Capability::Atom(name) => name.eq_ignore_ascii_case("UTF8=ACCEPT"),
+                _ => false,
+            }) {
+                enabled = true;
+                return false;
+            }
+        }
+        true
+    })?;
+    Ok(enabled)
 }
 
 /// Proton Mail Bridge greets with `* OK [...] ProtonMailBridge 03.23.01 -
@@ -539,12 +969,23 @@ fn connect_tcp(
     port: u16,
     connect_timeout: Duration,
     io_timeout: Duration,
+    require_loopback: bool,
 ) -> io::Result<TcpStream> {
     let addresses = (host, port).to_socket_addrs()?;
     let started = Instant::now();
     let mut last_error = None;
 
     for address in addresses {
+        if require_loopback && !address.ip().is_loopback() {
+            last_error = Some(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "refusing plaintext connection to non-loopback address {}",
+                    address.ip()
+                ),
+            ));
+            continue;
+        }
         let remaining = connect_timeout.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             break;
@@ -831,6 +1272,7 @@ mod tests {
             address.port(),
             Duration::from_secs(1),
             io_timeout,
+            true,
         )
         .unwrap();
 
@@ -838,5 +1280,172 @@ mod tests {
         assert_eq!(stream.write_timeout().unwrap(), Some(io_timeout));
         drop(stream);
         accepting.join().unwrap();
+    }
+
+    #[test]
+    fn connect_tcp_rejects_non_loopback_when_required() {
+        let err = connect_tcp(
+            "192.0.2.1",
+            1143,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("non-loopback"));
+    }
+
+    #[test]
+    fn append_drains_untagged_responses_before_continuation() {
+        let (mut session, server) = scripted_session(|reader, stream| {
+            let append = read_command(reader);
+            assert!(append.contains(" APPEND "));
+            stream
+                .write_all(b"* 3 EXISTS\r\n* OK still alive\r\n+ ready\r\n")
+                .unwrap();
+            let length = literal_length(&append);
+            let mut literal = vec![0; length + 2];
+            reader.read_exact(&mut literal).unwrap();
+            assert_eq!(&literal, b"body\r\n");
+            writeln!(
+                stream,
+                "{} OK [APPENDUID 1 77] appended\r",
+                command_tag(&append)
+            )
+            .unwrap();
+        });
+
+        assert_eq!(
+            session.append_draft("Drafts", b"body"),
+            AppendAttempt::Saved { uid: Some(77) }
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn append_bye_before_continuation_is_indeterminate() {
+        let (mut session, server) = scripted_session(|reader, stream| {
+            let append = read_command(reader);
+            assert!(append.contains(" APPEND "));
+            stream.write_all(b"* BYE server shutting down\r\n").unwrap();
+        });
+
+        assert_eq!(
+            session.append_draft("Drafts", b"body"),
+            AppendAttempt::Indeterminate
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_list_response_rejects_control_characters() {
+        let response = b"* LIST () \"/\" {9}\r\nBad\r\nName\r\n";
+        assert!(parse_list_response(response).is_err());
+        let nul_response = b"* LIST () \"/\" {8}\r\nBad\x00Name\r\n";
+        assert!(parse_list_response(nul_response).is_err());
+    }
+
+    #[test]
+    fn mailbox_methods_reject_control_characters() {
+        let (mut session, server) = scripted_session(|_, _| {});
+        for bad in ["", "Bad\0Name", "Bad\nName", "Bad\u{1b}Name"] {
+            assert!(session.select(bad).is_err());
+            assert!(session.examine(bad).is_err());
+            assert!(session.create(bad).is_err());
+            assert!(session.uid_mv("1", bad).is_err());
+            assert!(session.get_quota_root(bad).is_err());
+        }
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn enable_utf8_accept_and_non_ascii_literal_mailbox() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            stream.write_all(b"* OK scripted IMAP server\r\n").unwrap();
+
+            let login = read_command(&mut reader);
+            writeln!(stream, "{} OK logged in\r", command_tag(&login)).unwrap();
+
+            let capability = read_command(&mut reader);
+            write!(
+                stream,
+                "* CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+\r\n{} OK capabilities\r\n",
+                command_tag(&capability)
+            )
+            .unwrap();
+
+            let enable = read_command(&mut reader);
+            assert!(enable.contains(" ENABLE UTF8=ACCEPT"));
+            write!(
+                stream,
+                "* ENABLED UTF8=ACCEPT\r\n{} OK enabled\r\n",
+                command_tag(&enable)
+            )
+            .unwrap();
+
+            let examine = read_command(&mut reader);
+            assert!(examine.contains(" EXAMINE \"Envoyés\""));
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+        });
+
+        let mut session = connect("127.0.0.1", port, false, "user", "password").unwrap();
+        assert!(session.utf8_enabled);
+        session.examine("Envoyés").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_ascii_mailbox_uses_literal_when_utf8_not_enabled_and_literal_plus_supported() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            stream.write_all(b"* OK scripted IMAP server\r\n").unwrap();
+            let login = read_command(&mut reader);
+            writeln!(stream, "{} OK logged in\r", command_tag(&login)).unwrap();
+            let capability = read_command(&mut reader);
+            write!(
+                stream,
+                "* CAPABILITY IMAP4rev1 LITERAL+\r\n{} OK capabilities\r\n",
+                command_tag(&capability)
+            )
+            .unwrap();
+
+            let examine = read_command(&mut reader);
+            assert!(examine.contains(" EXAMINE {8+}\r\n"));
+            let name_line = read_command(&mut reader);
+            assert_eq!(name_line, "Envoyés\r\n");
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+        });
+
+        let mut session = connect("127.0.0.1", port, false, "user", "password").unwrap();
+        assert!(!session.utf8_enabled);
+        session.examine("Envoyés").unwrap();
+        server.join().unwrap();
     }
 }
