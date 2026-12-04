@@ -2176,6 +2176,7 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::time::Duration;
 
     fn draft_account() -> config::ResolvedAccount {
