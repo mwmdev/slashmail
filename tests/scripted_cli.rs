@@ -3179,8 +3179,8 @@ fn non_tty_confirmation_prompts_fail_without_mutating() {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(DETACHED_PROCESS);
         }
         let output = cmd.output().unwrap();
         let state = server.finish();
