@@ -1,3 +1,7 @@
+// Upstream `imap::Error` embeds `native_tls::HandshakeError`, which exceeds
+// Clippy's `result_large_err` threshold on Windows SChannel.
+#![allow(clippy::result_large_err)]
+
 use crate::draft::{AppendAttempt, DraftMailboxSession, HeaderFetch, MailboxListing};
 use crate::search;
 use anyhow::{Context, Result};
