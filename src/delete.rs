@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 
 use crate::connection::ImapSession;
-use crate::display::{display_messages, sanitize_folder_name, spinner};
+use crate::display::{display_messages_with_folder, sanitize_folder_name, spinner};
 use crate::search::{self, SearchCriteria};
 
 pub fn search_and_move(
@@ -45,7 +45,7 @@ pub fn search_and_move_with_account(
         return Ok(());
     }
 
-    display_messages(&messages);
+    display_messages_with_folder(&messages, criteria.all_folders);
 
     if dry_run {
         println!(

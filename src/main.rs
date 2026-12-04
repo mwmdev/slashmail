@@ -1413,7 +1413,7 @@ fn cmd_export(
         return Ok(());
     }
 
-    display::display_messages(&messages);
+    display::display_messages_with_folder(&messages, criteria.all_folders);
 
     let out_dir = args
         .output_dir
@@ -1522,7 +1522,7 @@ fn cmd_mark(
         return Ok(());
     }
 
-    display::display_messages(&messages);
+    display::display_messages_with_folder(&messages, criteria.all_folders);
 
     let action_desc =
         mark_action_desc(args.read, args.unread, args.set_flagged, args.clear_flagged);
@@ -1885,7 +1885,7 @@ fn cmd_search_accounts(accounts: &[config::ResolvedAccount], args: &SearchArgs) 
     if args.json {
         display::display_messages_json(&messages);
     } else {
-        display::display_messages(&messages);
+        display::display_messages_with_folder(&messages, args.filter.all_folders);
     }
     Ok(())
 }

@@ -91,8 +91,13 @@ document.querySelectorAll('.nav-menu').forEach((menu) => {
   };
 
   button.addEventListener('click', () => {
-    delete menu.dataset.dismissed;
-    setOpen(button.getAttribute('aria-expanded') !== 'true');
+    const nextOpen = button.getAttribute('aria-expanded') !== 'true';
+    if (nextOpen) {
+      delete menu.dataset.dismissed;
+    } else {
+      menu.dataset.dismissed = 'true';
+    }
+    setOpen(nextOpen);
   });
   menu.addEventListener('mouseenter', () => {
     if (!hoverMedia.matches || mobileNavMedia.matches) return;

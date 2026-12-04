@@ -710,6 +710,23 @@ fn serve_stream<S: Read + Write>(stream: S, shared: &Mutex<State>) {
             ("CAPABILITY", _) => out.extend(
                 format!("* CAPABILITY {}\r\n{tag} OK done\r\n", state.capabilities).bytes(),
             ),
+            ("ENABLE", _) => {
+                let arg = rest[verb.len() + 1..].trim();
+                let mut enabled = Vec::new();
+                for token in arg.split_whitespace() {
+                    if state
+                        .capabilities
+                        .split_whitespace()
+                        .any(|c| c.eq_ignore_ascii_case(token))
+                    {
+                        enabled.push(token);
+                    }
+                }
+                if !enabled.is_empty() {
+                    out.extend(format!("* ENABLED {}\r\n", enabled.join(" ")).bytes());
+                }
+                out.extend(format!("{tag} OK enabled\r\n").bytes());
+            }
             ("LIST", _) => {
                 for mailbox in state.mailboxes.iter().filter(|mailbox| !mailbox.unlisted) {
                     let name = if mailbox.literal {
@@ -2372,8 +2389,8 @@ fn generate_tls_identity(
 
     let cnf = dir.join(format!("{prefix}_openssl.cnf"));
     let key = dir.join(format!("{prefix}_key.pem"));
+    let key_pkcs8 = dir.join(format!("{prefix}_key_pkcs8.pem"));
     let cert = dir.join(format!("{prefix}_cert.pem"));
-    let p12 = dir.join(format!("{prefix}_identity.p12"));
     std::fs::write(
         &cnf,
         format!(
@@ -2402,24 +2419,22 @@ fn generate_tls_identity(
         String::from_utf8_lossy(&req.stderr)
     );
 
-    let pkcs12 = Command::new("openssl")
-        .args(["pkcs12", "-export", "-in"])
-        .arg(&cert)
-        .arg("-inkey")
+    let pkcs8 = Command::new("openssl")
+        .args(["pkcs8", "-topk8", "-nocrypt", "-in"])
         .arg(&key)
         .arg("-out")
-        .arg(&p12)
-        .args(["-passout", "pass:testpass"])
+        .arg(&key_pkcs8)
         .output()
         .unwrap();
     assert!(
-        pkcs12.status.success(),
-        "openssl pkcs12 failed: {}",
-        String::from_utf8_lossy(&pkcs12.stderr)
+        pkcs8.status.success(),
+        "openssl pkcs8 failed: {}",
+        String::from_utf8_lossy(&pkcs8.stderr)
     );
 
-    let p12_bytes = std::fs::read(&p12).unwrap();
-    let identity = Identity::from_pkcs12(&p12_bytes, "testpass").unwrap();
+    let cert_bytes = std::fs::read(&cert).unwrap();
+    let key_bytes = std::fs::read(&key_pkcs8).unwrap();
+    let identity = Identity::from_pkcs8(&cert_bytes, &key_bytes).unwrap();
     Some((cert, identity))
 }
 
@@ -3186,4 +3201,54 @@ fn non_tty_confirmation_prompts_fail_without_mutating() {
         );
         assert!(!dir.path().join("out").exists(), "{args:?} created output");
     }
+}
+
+#[test]
+fn non_ascii_count_omits_charset_when_utf8_accept_is_enabled() {
+    let cafe = message(1, "Café invoice");
+    let state = State::new("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[cafe, message(2, "Plain")],
+    );
+    let (output, state) = run(state, &["count", "--subject", "café", "--json"]);
+    assert_success(&output);
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["count"], 1);
+    assert!(
+        state.commands.iter().any(|c| c == "ENABLE UTF8=ACCEPT"),
+        "expected ENABLE UTF8=ACCEPT in {:?}",
+        state.commands
+    );
+    assert!(
+        state
+            .commands
+            .iter()
+            .any(|c| c == "UID SEARCH SUBJECT {5+}\r\ncafé"),
+        "expected UID SEARCH without CHARSET in {:?}",
+        state.commands
+    );
+}
+
+#[test]
+fn utf8_accept_without_enable_capability_falls_back_to_charset_utf8() {
+    let cafe = message(1, "Café invoice");
+    let state = State::new("IMAP4rev1 UTF8=ACCEPT LITERAL+").mailbox("INBOX", &[Some(1)], &[cafe]);
+    let (output, state) = run(state, &["count", "--subject", "café", "--json"]);
+    assert_success(&output);
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(parsed["count"], 1);
+    assert!(
+        !state.commands.iter().any(|c| c.starts_with("ENABLE ")),
+        "should not send ENABLE without ENABLE capability: {:?}",
+        state.commands
+    );
+    assert!(
+        state
+            .commands
+            .iter()
+            .any(|c| c == "UID SEARCH CHARSET UTF-8 SUBJECT {5+}\r\ncafé"),
+        "expected CHARSET UTF-8 fallback in {:?}",
+        state.commands
+    );
 }

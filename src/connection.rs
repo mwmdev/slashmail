@@ -264,11 +264,12 @@ impl ImapSession {
     }
 
     /// Run `UID SEARCH`. Queries containing UTF-8 literals declare
-    /// `CHARSET UTF-8` and must pass `search::ensure_query_supported`, so no
-    /// continuation is needed.
+    /// `CHARSET UTF-8` unless RFC 6855 `UTF8=ACCEPT` has been enabled, and
+    /// must pass `search::ensure_query_supported`, so no continuation is
+    /// needed.
     pub fn uid_search(&mut self, query: &str) -> Result<HashSet<u32>> {
         search::ensure_query_supported(self, query)?;
-        let command = if query.is_ascii() {
+        let command = if query.is_ascii() || self.utf8_enabled {
             std::borrow::Cow::Borrowed(query)
         } else {
             std::borrow::Cow::Owned(format!("CHARSET UTF-8 {query}"))
@@ -917,7 +918,7 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
     drop(caps);
 
     let mut utf8_enabled = false;
-    if capabilities.contains("UTF8=ACCEPT") {
+    if capabilities.contains("ENABLE") && capabilities.contains("UTF8=ACCEPT") {
         let enable_result = match &mut session {
             Inner::Plain(s, _) => s.run_command_and_read_response("ENABLE UTF8=ACCEPT"),
             Inner::Tls(s, _) => s.run_command_and_read_response("ENABLE UTF8=ACCEPT"),
@@ -941,12 +942,25 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
 
 fn parse_enabled_utf8(data: &[u8]) -> Result<bool> {
     let mut enabled = false;
-    parse_responses(data, |_, response| {
+    parse_responses(data, |raw, response| {
         if let imap_proto::Response::Capabilities(caps) = response {
-            if caps.iter().any(|cap| match cap {
-                imap_proto::Capability::Atom(name) => name.eq_ignore_ascii_case("UTF8=ACCEPT"),
-                _ => false,
-            }) {
+            let is_enabled_line = raw
+                .strip_prefix(b"* ")
+                .map(|rest| {
+                    let trimmed = rest.trim_ascii_start();
+                    trimmed.len() >= b"ENABLED".len()
+                        && trimmed[..b"ENABLED".len()].eq_ignore_ascii_case(b"ENABLED")
+                        && trimmed
+                            .get(b"ENABLED".len())
+                            .is_none_or(|b| b.is_ascii_whitespace())
+                })
+                .unwrap_or(false);
+            if is_enabled_line
+                && caps.iter().any(|cap| match cap {
+                    imap_proto::Capability::Atom(name) => name.eq_ignore_ascii_case("UTF8=ACCEPT"),
+                    _ => false,
+                })
+            {
                 enabled = true;
                 return false;
             }
@@ -1446,6 +1460,67 @@ mod tests {
         let mut session = connect("127.0.0.1", port, false, "user", "password").unwrap();
         assert!(!session.utf8_enabled);
         session.examine("Envoyés").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_enabled_utf8_requires_enabled_response_line() {
+        assert!(parse_enabled_utf8(b"* ENABLED UTF8=ACCEPT\r\n").unwrap());
+        assert!(parse_enabled_utf8(b"* enabled utf8=accept\r\n").unwrap());
+        assert!(
+            !parse_enabled_utf8(b"* CAPABILITY IMAP4rev1 UTF8=ACCEPT\r\n* ENABLED\r\n").unwrap()
+        );
+    }
+
+    #[test]
+    fn uid_search_omits_charset_when_utf8_enabled() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            stream.write_all(b"* OK scripted IMAP server\r\n").unwrap();
+            let login = read_command(&mut reader);
+            writeln!(stream, "{} OK logged in\r", command_tag(&login)).unwrap();
+            let capability = read_command(&mut reader);
+            write!(
+                stream,
+                "* CAPABILITY IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+\r\n{} OK capabilities\r\n",
+                command_tag(&capability)
+            )
+            .unwrap();
+            let enable = read_command(&mut reader);
+            assert!(enable.ends_with(" ENABLE UTF8=ACCEPT\r\n"));
+            writeln!(
+                stream,
+                "* ENABLED UTF8=ACCEPT\r\n{} OK enabled\r",
+                command_tag(&enable)
+            )
+            .unwrap();
+
+            let search = read_command(&mut reader);
+            assert!(
+                search.contains(" UID SEARCH SUBJECT {5+}\r\n") && !search.contains("CHARSET"),
+                "unexpected UID SEARCH command: {search:?}"
+            );
+            let literal_body = read_command(&mut reader);
+            assert_eq!(literal_body, "café\r\n");
+            writeln!(
+                stream,
+                "* SEARCH 7\r\n{} OK searched\r",
+                command_tag(&search)
+            )
+            .unwrap();
+        });
+
+        let mut session = connect("127.0.0.1", port, false, "user", "password").unwrap();
+        assert!(session.utf8_enabled);
+        let uids = session.uid_search("SUBJECT {5+}\r\ncafé").unwrap();
+        assert_eq!(uids, HashSet::from([7]));
         server.join().unwrap();
     }
 }

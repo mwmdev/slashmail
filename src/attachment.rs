@@ -93,10 +93,15 @@ pub(crate) fn is_attachment(part: &mailparse::ParsedMail<'_>) -> bool {
         return false;
     }
     let mime = part.ctype.mimetype.to_ascii_lowercase();
-    mime == "message/rfc822"
-        || (!mime.starts_with("text/")
-            && !mime.starts_with("multipart/")
-            && part.ctype.params.contains_key("name"))
+    if mime == "message/rfc822" {
+        return true;
+    }
+    if part.headers.get_first_value("Content-ID").is_some() {
+        return false;
+    }
+    !mime.starts_with("text/")
+        && !mime.starts_with("multipart/")
+        && part.ctype.params.contains_key("name")
 }
 
 pub fn is_unsafe_filename_character(character: char) -> bool {
@@ -989,5 +994,26 @@ Content-Transfer-Encoding: base64\r\n\
             .map(|(_, p)| p.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["σ.txt", "ς (2).txt"]);
+    }
+
+    #[test]
+    fn dispositionless_content_id_inline_parts_are_excluded_unless_explicitly_attached() {
+        let raw = b"Content-Type: multipart/related; boundary=r\r\n\r\n\
+--r\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@example.com\">\r\n\
+--r\nContent-Type: image/png; name=\"logo.png\"\r\nContent-ID: <logo@example.com>\r\n\r\npng1\r\n\
+--r\nContent-Type: image/png; name=\"explicit.png\"\r\nContent-ID: <explicit@example.com>\r\nContent-Disposition: attachment; filename=\"explicit.png\"\r\n\r\npng2\r\n\
+--r\nContent-Type: application/pdf; name=\"doc.pdf\"\r\n\r\npdf\r\n\
+--r--";
+        let attachments = attachments_from_message(raw, &[]).unwrap();
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| (a.part.to_string(), a.filename.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("3".to_string(), "explicit.png"),
+                ("4".to_string(), "doc.pdf")
+            ]
+        );
     }
 }

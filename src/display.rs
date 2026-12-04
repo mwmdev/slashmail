@@ -312,14 +312,25 @@ pub fn display_messages_json(messages: &[MessageRow]) {
     println!("{}", serde_json::to_string(messages).unwrap());
 }
 
-pub fn display_messages(messages: &[MessageRow]) {
-    if messages.is_empty() {
-        println!("No messages found.");
-        return;
+fn has_multiple_folders(messages: &[MessageRow]) -> bool {
+    let mut first: Option<&str> = None;
+    for folder in messages.iter().filter_map(|m| m.folder.as_deref()) {
+        if folder.is_empty() {
+            continue;
+        }
+        match first {
+            None => first = Some(folder),
+            Some(existing) if existing != folder => return true,
+            Some(_) => {}
+        }
     }
+    false
+}
 
+fn render_messages_table(messages: &[MessageRow], show_folder: bool) -> String {
     let has_account = messages.iter().any(|m| m.account.is_some());
-    let has_folder = messages.iter().any(|m| m.folder.is_some());
+    let has_folder = (show_folder || has_multiple_folders(messages))
+        && messages.iter().any(|m| m.folder.is_some());
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
     table.set_content_arrangement(ContentArrangement::Dynamic);
@@ -358,7 +369,20 @@ pub fn display_messages(messages: &[MessageRow]) {
         table.add_row(row);
     }
 
-    println!("{table}");
+    table.to_string()
+}
+
+pub fn display_messages(messages: &[MessageRow]) {
+    display_messages_with_folder(messages, false);
+}
+
+pub fn display_messages_with_folder(messages: &[MessageRow], show_folder: bool) {
+    if messages.is_empty() {
+        println!("No messages found.");
+        return;
+    }
+
+    println!("{}", render_messages_table(messages, show_folder));
     println!("{} message(s)", messages.len());
 }
 
@@ -586,5 +610,33 @@ mod tests {
         let sp = spinner("Testing...");
         sp.finish();
         let _dropped = spinner("Dropping...");
+    }
+
+    #[test]
+    fn table_hides_folder_for_single_folder_unless_requested_or_multiple() {
+        let single = vec![
+            MessageRow {
+                folder: Some("INBOX".into()),
+                ..row(1)
+            },
+            MessageRow {
+                folder: Some("INBOX".into()),
+                ..row(2)
+            },
+        ];
+        assert!(!render_messages_table(&single, false).contains("Folder"));
+        assert!(render_messages_table(&single, true).contains("Folder"));
+
+        let multi = vec![
+            MessageRow {
+                folder: Some("INBOX".into()),
+                ..row(1)
+            },
+            MessageRow {
+                folder: Some("Archive".into()),
+                ..row(2)
+            },
+        ];
+        assert!(render_messages_table(&multi, false).contains("Folder"));
     }
 }
