@@ -55,7 +55,7 @@ jobs:
             cross: false
             features: ""
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             artifact: slashmail-macos-aarch64.tar.gz
             cross: false
             features: ""
