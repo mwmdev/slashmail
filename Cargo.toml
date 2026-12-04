@@ -11,7 +11,7 @@ homepage = "https://www.slashmail.io"
 readme = "README.md"
 keywords = ["email", "imap", "cli", "search", "draft"]
 categories = ["command-line-utilities", "email"]
-exclude = [".github/", "static/", "AGENTS.md", "audit.md", "deny.toml", "flake.nix", "flake.lock"]
+exclude = [".github/", "static/", "AGENTS.md", "audit.md", "deny.toml", "flake.nix", "flake.lock", "docs/", "review.md", ".arvo.toml", "scripts/", "shell.nix"]
 
 [dependencies]
 imap = "=3.0.0-alpha.15"
@@ -35,7 +35,7 @@ regex = "1"
 zeroize = "1"
 openssl = { version = "0.10", features = ["vendored"], optional = true }
 html2text = "0.15.5"
-lettre = { version = "=0.11.19", default-features = false, features = ["builder", "mime03"] }
+lettre = { version = "=0.11.25", default-features = false, features = ["builder", "mime03"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -45,7 +45,7 @@ vendored-openssl = ["openssl"]
 integration-tests = []
 
 [dev-dependencies]
-lettre = { version = "=0.11.19", default-features = false, features = ["builder", "mime03", "smtp-transport", "native-tls"] }
+lettre = { version = "=0.11.25", default-features = false, features = ["builder", "mime03", "smtp-transport", "native-tls"] }
 tempfile = ">=3,<3.25"
 parking_lot = "0.12"
 

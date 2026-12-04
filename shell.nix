@@ -8,5 +8,6 @@ pkgs.mkShell {
     rustfmt
     pkg-config
     openssl
+    cargo-deny
   ];
 }
