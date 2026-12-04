@@ -4,11 +4,12 @@
 //! missing capabilities, changing UIDVALIDITY, injected failures, and
 //! malformed STATUS/QUOTA data. Every test runs the compiled CLI.
 
+use native_tls::{Identity, TlsAcceptor};
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -63,6 +64,20 @@ struct Mailbox {
     messages: Vec<Message>,
 }
 
+#[derive(Clone, Debug)]
+enum AppendMode {
+    /// Store message in target mailbox and reply `OK [APPENDUID <uv> <uid>] appended`.
+    Normal,
+    /// Store message in target mailbox and reply `OK appended` without `APPENDUID`.
+    NoAppendUid,
+    /// Read the literal, optionally save it, and drop the connection before tagged `OK`.
+    DisconnectAfterLiteral { save_message: bool },
+    /// Reply `OK [APPENDUID <uv> 1,2]` (invalid multi-UID set).
+    InvalidAppendUid { save_message: bool },
+    /// Reply `NO <text>` before sending `+ go ahead`.
+    PreLiteralNo(String),
+}
+
 #[derive(Default)]
 struct State {
     capabilities: String,
@@ -73,6 +88,8 @@ struct State {
     quota: String,
     /// Command prefixes answered with `NO <text>`.
     fail: Vec<(String, String)>,
+    /// Queued APPEND behaviors (defaults to `AppendMode::Normal` when empty).
+    append_modes: VecDeque<AppendMode>,
     commands: Vec<String>,
     selected: Option<usize>,
     /// The selected mailbox was opened with EXAMINE.
@@ -130,6 +147,11 @@ impl State {
 
     fn fail(mut self, prefix: &str, text: &str) -> Self {
         self.fail.push((prefix.to_string(), text.to_string()));
+        self
+    }
+
+    fn append_mode(mut self, mode: AppendMode) -> Self {
+        self.append_modes.push_back(mode);
         self
     }
 
@@ -219,12 +241,51 @@ impl Server {
             match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false).unwrap();
-                    serve(stream, &shared);
-                    return;
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .unwrap();
+                    serve_stream(stream, &shared);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     // The CLI waits for the greeting, so once it has exited
                     // no connection can still be pending.
+                    if stopped.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        });
+        Server {
+            port,
+            state,
+            stop,
+            handle,
+        }
+    }
+
+    fn start_tls(state: State, identity: Identity) -> Server {
+        let acceptor = Arc::new(TlsAcceptor::new(identity).unwrap());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(Mutex::new(state));
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::clone(&state);
+        let stopped = Arc::clone(&stop);
+        let handle = thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(20)))
+                        .unwrap();
+                    if let Ok(tls_stream) = acceptor.accept(stream) {
+                        serve_stream(tls_stream, &shared);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if stopped.load(Ordering::SeqCst) {
                         return;
                     }
@@ -250,7 +311,10 @@ impl Server {
     }
 }
 
-fn read_command(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream) -> Option<Vec<u8>> {
+fn read_command<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    shared: &Mutex<State>,
+) -> Option<Vec<u8>> {
     let mut command = Vec::new();
     loop {
         let mut line = Vec::new();
@@ -262,16 +326,36 @@ fn read_command(reader: &mut BufReader<TcpStream>, writer: &mut TcpStream) -> Op
             break;
         };
         if !line.ends_with(b"+}\r\n") {
-            writer.write_all(b"+ go ahead\r\n").ok()?;
+            let pre_literal_fail = {
+                let state = shared.lock();
+                std::str::from_utf8(&line)
+                    .ok()
+                    .and_then(|s| s.split_once(' '))
+                    .is_some_and(|(_, rest)| {
+                        rest.to_ascii_uppercase().starts_with("APPEND ")
+                            && (state
+                                .fail
+                                .iter()
+                                .any(|(prefix, _)| rest.starts_with(prefix))
+                                || matches!(
+                                    state.append_modes.front(),
+                                    Some(AppendMode::PreLiteralNo(_))
+                                ))
+                    })
+            };
+            if pre_literal_fail {
+                break;
+            }
+            reader.get_mut().write_all(b"+ go ahead\r\n").ok()?;
+            reader.get_mut().flush().ok()?;
         }
         let mut literal = vec![0; length];
         reader.read_exact(&mut literal).ok()?;
         command.extend_from_slice(&literal);
     }
-    while command
-        .last()
-        .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
-    {
+    if command.ends_with(b"\r\n") {
+        command.truncate(command.len() - 2);
+    } else if command.ends_with(b"\n") {
         command.pop();
     }
     Some(command)
@@ -425,6 +509,7 @@ fn matching_uids(messages: &[Message], query: &str) -> Vec<u32> {
     let mut subject = None;
     let mut uids = None;
     let mut since = None;
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut rest = query;
     while !rest.is_empty() {
         rest = rest.trim_start();
@@ -439,6 +524,11 @@ fn matching_uids(messages: &[Message], query: &str) -> Vec<u32> {
         } else if let Some(after) = rest.strip_prefix("SINCE ") {
             let (value, remaining) = take_astring(after);
             since = Some(civil_date(&value));
+            rest = remaining;
+        } else if let Some(after) = rest.strip_prefix("HEADER ") {
+            let (field, after_field) = take_astring(after.trim_start());
+            let (value, remaining) = take_astring(after_field.trim_start());
+            headers.push((field.to_ascii_lowercase(), value.to_ascii_lowercase()));
             rest = remaining;
         } else {
             let (_, remaining) = take_astring(rest);
@@ -465,20 +555,122 @@ fn matching_uids(messages: &[Message], query: &str) -> Vec<u32> {
                 day >= since
             })
         })
+        .filter(|m| {
+            headers.iter().all(|(field, value)| {
+                let text = String::from_utf8_lossy(&m.raw);
+                let header_end = text
+                    .find("\r\n\r\n")
+                    .or_else(|| text.find("\n\n"))
+                    .unwrap_or(text.len());
+                text[..header_end].lines().any(|line| {
+                    line.split_once(':').is_some_and(|(name, val)| {
+                        name.trim().eq_ignore_ascii_case(field)
+                            && val.to_ascii_lowercase().contains(value)
+                    })
+                })
+            })
+        })
         .map(|m| m.uid)
         .collect()
 }
 
-fn serve(stream: TcpStream, shared: &Mutex<State>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .unwrap();
-    let mut writer = stream.try_clone().unwrap();
+fn serve_stream<S: Read + Write>(stream: S, shared: &Mutex<State>) {
+    {
+        let mut state = shared.lock();
+        state.selected = None;
+        state.read_only = false;
+    }
     let mut reader = BufReader::new(stream);
     let greeting = format!("* OK {}\r\n", shared.lock().greeting);
-    writer.write_all(greeting.as_bytes()).unwrap();
+    if reader.get_mut().write_all(greeting.as_bytes()).is_err() {
+        return;
+    }
+    let _ = reader.get_mut().flush();
 
-    while let Some(raw) = read_command(&mut reader, &mut writer) {
+    while let Some(raw) = read_command(&mut reader, shared) {
+        let first_line_end = raw
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(raw.len());
+        let first_line = String::from_utf8_lossy(&raw[..first_line_end]).into_owned();
+        let (first_tag, first_rest) = first_line.split_once(' ').unwrap();
+        let first_verb = first_rest.split(' ').next().unwrap().to_ascii_uppercase();
+
+        if first_verb == "APPEND" {
+            let mut state = shared.lock();
+            state.commands.push(first_rest.to_string());
+            if let Some((_, text)) = state
+                .fail
+                .iter()
+                .find(|(prefix, _)| first_rest.starts_with(prefix))
+            {
+                let reply = format!("{first_tag} NO {text}\r\n");
+                drop(state);
+                let _ = reader.get_mut().write_all(reply.as_bytes());
+                let _ = reader.get_mut().flush();
+                continue;
+            }
+
+            let mode = state.append_modes.pop_front().unwrap_or(AppendMode::Normal);
+            if let AppendMode::PreLiteralNo(text) = mode {
+                let reply = format!("{first_tag} NO {text}\r\n");
+                drop(state);
+                let _ = reader.get_mut().write_all(reply.as_bytes());
+                let _ = reader.get_mut().flush();
+                continue;
+            }
+
+            let (mailbox_name, _) = take_astring(&first_rest[7..]);
+            let body = if first_line_end + 2 <= raw.len() {
+                raw[first_line_end + 2..].to_vec()
+            } else {
+                Vec::new()
+            };
+
+            let reply = match state.find(&mailbox_name) {
+                None => format!("{first_tag} NO [TRYCREATE] no such mailbox\r\n"),
+                Some(index) => {
+                    let uid = state.mailboxes[index].next_uid;
+                    let validity = state.mailboxes[index]
+                        .uid_validity
+                        .last()
+                        .copied()
+                        .flatten()
+                        .unwrap_or(1);
+                    let save_message = match &mode {
+                        AppendMode::Normal | AppendMode::NoAppendUid => true,
+                        AppendMode::DisconnectAfterLiteral { save_message }
+                        | AppendMode::InvalidAppendUid { save_message } => *save_message,
+                        AppendMode::PreLiteralNo(_) => unreachable!(),
+                    };
+                    if save_message {
+                        state.mailboxes[index].next_uid += 1;
+                        state.mailboxes[index]
+                            .messages
+                            .push(raw_message(uid, &body));
+                    }
+                    match mode {
+                        AppendMode::Normal => {
+                            format!("{first_tag} OK [APPENDUID {validity} {uid}] appended\r\n")
+                        }
+                        AppendMode::NoAppendUid => format!("{first_tag} OK appended\r\n"),
+                        AppendMode::InvalidAppendUid { .. } => {
+                            format!("{first_tag} OK [APPENDUID {validity} 1,2] appended\r\n")
+                        }
+                        AppendMode::DisconnectAfterLiteral { .. } => {
+                            drop(state);
+                            return;
+                        }
+                        AppendMode::PreLiteralNo(_) => unreachable!(),
+                    }
+                }
+            };
+            drop(state);
+            let _ = reader.get_mut().write_all(reply.as_bytes());
+            let _ = reader.get_mut().flush();
+            continue;
+        }
+
         let command = String::from_utf8(raw).unwrap();
         let (tag, rest) = command.split_once(' ').unwrap();
         let mut state = shared.lock();
@@ -491,7 +683,8 @@ fn serve(stream: TcpStream, shared: &Mutex<State>) {
         {
             let reply = format!("{tag} NO {text}\r\n");
             drop(state);
-            writer.write_all(reply.as_bytes()).unwrap();
+            let _ = reader.get_mut().write_all(reply.as_bytes());
+            let _ = reader.get_mut().flush();
             continue;
         }
 
@@ -508,7 +701,8 @@ fn serve(stream: TcpStream, shared: &Mutex<State>) {
             // Like a real server: EXAMINE opens the mailbox read-only.
             out.extend(format!("{tag} NO [READ-ONLY] mailbox is read-only\r\n").bytes());
             drop(state);
-            writer.write_all(&out).unwrap();
+            let _ = reader.get_mut().write_all(&out);
+            let _ = reader.get_mut().flush();
             continue;
         }
         match (verb.as_str(), uid_verb.as_deref()) {
@@ -601,7 +795,8 @@ fn serve(stream: TcpStream, shared: &Mutex<State>) {
                     }
                     out.extend(format!("{tag} OK fetched\r\n").bytes());
                     drop(state);
-                    writer.write_all(&out).unwrap();
+                    let _ = reader.get_mut().write_all(&out);
+                    let _ = reader.get_mut().flush();
                     continue;
                 }
                 let section = items
@@ -727,13 +922,15 @@ fn serve(stream: TcpStream, shared: &Mutex<State>) {
             ("LOGOUT", _) => {
                 out.extend(format!("* BYE\r\n{tag} OK bye\r\n").bytes());
                 drop(state);
-                let _ = writer.write_all(&out);
+                let _ = reader.get_mut().write_all(&out);
+                let _ = reader.get_mut().flush();
                 return;
             }
             _ => out.extend(format!("{tag} BAD unsupported\r\n").bytes()),
         }
         drop(state);
-        writer.write_all(&out).unwrap();
+        let _ = reader.get_mut().write_all(&out);
+        let _ = reader.get_mut().flush();
     }
 }
 
@@ -2156,4 +2353,837 @@ fn folder_and_all_folders_conflict_without_connecting() {
         stderr(&output)
     );
     assert!(server.finish().commands.is_empty());
+}
+
+fn generate_tls_identity(
+    dir: &Path,
+    prefix: &str,
+    cn: &str,
+    san: &str,
+) -> Option<(PathBuf, Identity)> {
+    let openssl_ok = Command::new("openssl")
+        .arg("version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !openssl_ok {
+        eprintln!("skipping TLS test: openssl CLI not available");
+        return None;
+    }
+
+    let cnf = dir.join(format!("{prefix}_openssl.cnf"));
+    let key = dir.join(format!("{prefix}_key.pem"));
+    let cert = dir.join(format!("{prefix}_cert.pem"));
+    let p12 = dir.join(format!("{prefix}_identity.p12"));
+    std::fs::write(
+        &cnf,
+        format!(
+            "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n\n\
+             [dn]\nCN = {cn}\n\n\
+             [v3_ext]\nbasicConstraints = critical, CA:TRUE\n\
+             keyUsage = critical, digitalSignature, keyEncipherment, keyCertSign\n\
+             extendedKeyUsage = serverAuth\n\
+             subjectAltName = {san}\n"
+        ),
+    )
+    .unwrap();
+
+    let req = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout"])
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .args(["-days", "1", "-config"])
+        .arg(&cnf)
+        .output()
+        .unwrap();
+    assert!(
+        req.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&req.stderr)
+    );
+
+    let pkcs12 = Command::new("openssl")
+        .args(["pkcs12", "-export", "-in"])
+        .arg(&cert)
+        .arg("-inkey")
+        .arg(&key)
+        .arg("-out")
+        .arg(&p12)
+        .args(["-passout", "pass:testpass"])
+        .output()
+        .unwrap();
+    assert!(
+        pkcs12.status.success(),
+        "openssl pkcs12 failed: {}",
+        String::from_utf8_lossy(&pkcs12.stderr)
+    );
+
+    let p12_bytes = std::fs::read(&p12).unwrap();
+    let identity = Identity::from_pkcs12(&p12_bytes, "testpass").unwrap();
+    Some((cert, identity))
+}
+
+fn run_in_with_stdin(state: State, dir: &Path, args: &[&str], stdin_data: &str) -> (Output, State) {
+    let server = Server::start(state);
+    let config = dir.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir)
+        .arg("--config")
+        .arg(&config)
+        .args(["--host", "127.0.0.1", "--port", &server.port.to_string()])
+        .args(["-u", "user@example.com"])
+        .args(args)
+        .env("SLASHMAIL_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin_data.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    (output, server.finish())
+}
+
+fn run_with_stdin(state: State, args: &[&str], stdin_data: &str) -> (Output, State) {
+    let dir = tempfile::tempdir().unwrap();
+    run_in_with_stdin(state, dir.path(), args, stdin_data)
+}
+
+#[test]
+fn tls_rejects_untrusted_self_signed_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((_cert, identity)) = generate_tls_identity(
+        dir.path(),
+        "untrusted",
+        "127.0.0.1",
+        "IP:127.0.0.1,DNS:localhost",
+    ) else {
+        return;
+    };
+
+    let server = Server::start_tls(
+        State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[message(1, "Secret")]),
+        identity,
+    );
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &server.port.to_string(),
+            "--tls",
+            "-u",
+            "user@example.com",
+            "count",
+        ])
+        .env("SLASHMAIL_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let state = server.finish();
+    assert_failure(&output, "Failed to TLS-connect to");
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
+}
+
+#[test]
+fn tls_rejects_hostname_mismatch_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, identity)) = generate_tls_identity(
+        dir.path(),
+        "mismatch",
+        "wrong.example.invalid",
+        "DNS:wrong.example.invalid",
+    ) else {
+        return;
+    };
+
+    let server = Server::start_tls(
+        State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[message(1, "Secret")]),
+        identity,
+    );
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_slashmail"));
+    cmd.current_dir(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &server.port.to_string(),
+            "--tls",
+            "-u",
+            "user@example.com",
+            "count",
+        ])
+        .env("SLASHMAIL_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::null());
+    // On OpenSSL backends, trust the ephemeral cert so failure proves hostname verification.
+    if cfg!(any(
+        all(unix, not(target_os = "macos")),
+        feature = "vendored-openssl"
+    )) {
+        cmd.env("SSL_CERT_FILE", &cert);
+    }
+    let output = cmd.output().unwrap();
+    let state = server.finish();
+    assert_failure(&output, "Failed to TLS-connect to");
+    assert!(state.commands.is_empty(), "{:?}", state.commands);
+}
+
+#[cfg(any(all(unix, not(target_os = "macos")), feature = "vendored-openssl"))]
+#[test]
+fn tls_trusted_certificate_completes_login_and_imap_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, identity)) = generate_tls_identity(
+        dir.path(),
+        "trusted",
+        "127.0.0.1",
+        "IP:127.0.0.1,DNS:localhost",
+    ) else {
+        return;
+    };
+
+    // Exercise `--tls` CLI flag with `search`.
+    let server = Server::start_tls(
+        State::new("IMAP4rev1 SORT").mailbox("INBOX", &[Some(1)], &[message(1, "Encrypted")]),
+        identity.clone(),
+    );
+    let config = dir.path().join("config_cli.toml");
+    std::fs::write(&config, "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &server.port.to_string(),
+            "--tls",
+            "-u",
+            "user@example.com",
+            "search",
+            "--subject",
+            "Encrypted",
+            "--json",
+        ])
+        .env("SLASHMAIL_PASS", "secret")
+        .env("SSL_CERT_FILE", &cert)
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let state = server.finish();
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(rows[0]["uid"], 1);
+    assert!(state.commands.iter().any(|c| c.starts_with("LOGIN ")));
+    assert!(state.commands.iter().any(|c| c.starts_with("UID SORT ")));
+
+    // Exercise `tls = true` in config file with `count`.
+    let server = Server::start_tls(
+        State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[message(1, "Encrypted")]),
+        identity,
+    );
+    let config = dir.path().join("config_file.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "host = \"127.0.0.1\"\nport = {}\ntls = true\nuser = \"user@example.com\"\n",
+            server.port
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args(["count"])
+        .env("SLASHMAIL_PASS", "secret")
+        .env("SSL_CERT_FILE", &cert)
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let state = server.finish();
+    assert_success(&output);
+    assert!(stdout(&output).contains("1 message(s) in INBOX"));
+    assert!(state.commands.iter().any(|c| c.starts_with("LOGIN ")));
+    assert!(state.commands.iter().any(|c| c.starts_with("UID SEARCH ")));
+}
+
+#[test]
+fn draft_and_reply_appenduid_and_special_use_discovery() {
+    let state = || {
+        State::new("IMAP4rev1 UIDPLUS")
+            .mailbox("INBOX", &[Some(10)], &[message(4, "Source topic")])
+            .special("My Drafts", "\\HasNoChildren \\Drafts")
+    };
+
+    let (output, server) = run_with_stdin(
+        state(),
+        &[
+            "draft",
+            "--to",
+            "recipient@example.com",
+            "--subject",
+            "New draft",
+            "--json",
+        ],
+        "Draft body",
+    );
+    assert_success(&output);
+    let receipt: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(receipt["folder"], "My Drafts");
+    assert_eq!(receipt["uid"], 1);
+    assert_eq!(receipt["subject"], "New draft");
+    assert_eq!(receipt["to"], serde_json::json!(["recipient@example.com"]));
+    assert!(server
+        .commands
+        .iter()
+        .any(|c| c.starts_with(r#"APPEND "My Drafts" (\Draft)"#)));
+    assert!(!server
+        .commands
+        .iter()
+        .any(|c| c.starts_with("UID SEARCH HEADER")));
+
+    let (output, server) = run_with_stdin(state(), &["reply", "4", "--json"], "Reply body");
+    assert_success(&output);
+    let receipt: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(receipt["folder"], "My Drafts");
+    assert_eq!(receipt["uid"], 1);
+    assert_eq!(receipt["subject"], "Re: Source topic");
+    assert_eq!(receipt["to"], serde_json::json!(["sender@example.com"]));
+    assert!(server
+        .commands
+        .iter()
+        .any(|c| c.starts_with(r#"APPEND "My Drafts" (\Draft)"#)));
+}
+
+#[test]
+fn draft_and_reply_recover_uid_without_appenduid() {
+    let state = || {
+        let mut s = State::new("IMAP4rev1")
+            .mailbox("INBOX", &[Some(10)], &[message(4, "Source topic")])
+            .mailbox("My Drafts", &[Some(20)], &[message(10, "Old draft")])
+            .append_mode(AppendMode::NoAppendUid);
+        let idx = s.find("My Drafts").unwrap();
+        s.mailboxes[idx].attributes = "\\Drafts".to_string();
+        s
+    };
+
+    for (args, expected_subject) in [
+        (
+            vec![
+                "draft",
+                "--to",
+                "recipient@example.com",
+                "--subject",
+                "Recovered draft",
+                "--json",
+            ],
+            "Recovered draft",
+        ),
+        (vec!["reply", "4", "--json"], "Re: Source topic"),
+    ] {
+        let (output, server) = run_with_stdin(state(), &args, "Body text");
+        assert_success(&output);
+        let receipt: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(receipt["folder"], "My Drafts");
+        assert_eq!(receipt["uid"], 11, "{args:?}: {receipt}");
+        assert_eq!(receipt["subject"], expected_subject);
+        assert!(
+            server
+                .commands
+                .iter()
+                .any(|c| c.contains("UID SEARCH HEADER Message-ID")),
+            "{:?}",
+            server.commands
+        );
+        assert!(
+            server
+                .commands
+                .iter()
+                .any(|c| c.starts_with("UID FETCH 11 BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")),
+            "{:?}",
+            server.commands
+        );
+    }
+}
+
+#[test]
+fn draft_and_reply_recover_via_reconnect_after_post_literal_disconnect() {
+    let state = || {
+        State::new("IMAP4rev1 UIDPLUS")
+            .mailbox("INBOX", &[Some(10)], &[message(4, "Source topic")])
+            .special("Drafts", "\\Drafts")
+            .append_mode(AppendMode::DisconnectAfterLiteral { save_message: true })
+    };
+
+    for (args, expected_subject) in [
+        (
+            vec![
+                "draft",
+                "--to",
+                "recipient@example.com",
+                "--subject",
+                "Reconnect draft",
+                "--json",
+            ],
+            "Reconnect draft",
+        ),
+        (vec!["reply", "4", "--json"], "Re: Source topic"),
+    ] {
+        let (output, server) = run_with_stdin(state(), &args, "Body text");
+        assert_success(&output);
+        let receipt: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(receipt["folder"], "Drafts");
+        assert_eq!(receipt["uid"], 1, "{args:?}: {receipt}");
+        assert_eq!(receipt["subject"], expected_subject);
+        let logins = server
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("LOGIN "))
+            .count();
+        assert_eq!(logins, 2, "expected reconnect LOGIN: {:?}", server.commands);
+        assert!(server
+            .commands
+            .iter()
+            .any(|c| c.contains("UID SEARCH HEADER Message-ID")));
+    }
+}
+
+#[test]
+fn draft_and_reply_report_saved_uid_unresolved_unknown_and_pre_literal_failures() {
+    let base = || {
+        State::new("IMAP4rev1 UIDPLUS")
+            .mailbox("INBOX", &[Some(10)], &[message(4, "Source topic")])
+            .special("Drafts", "\\Drafts")
+    };
+
+    // SavedUidUnresolved: APPEND succeeded without UID, and recovery search failed.
+    for args in [
+        vec!["draft", "--to", "a@example.com", "--subject", "Unresolved"],
+        vec!["reply", "4"],
+    ] {
+        let (output, _) = run_with_stdin(
+            base()
+                .append_mode(AppendMode::NoAppendUid)
+                .fail("UID SEARCH HEADER", "search failed"),
+            &args,
+            "Body",
+        );
+        assert_failure(
+            &output,
+            "The draft was saved, but its UID could not be resolved; inspect the Drafts folder before retrying",
+        );
+    }
+
+    // SavedUidUnresolved via invalid multi-UID APPENDUID when message cannot be located.
+    let (output, _) = run_with_stdin(
+        base().append_mode(AppendMode::InvalidAppendUid {
+            save_message: false,
+        }),
+        &["draft", "--to", "a@example.com", "--subject", "Invalid UID"],
+        "Body",
+    );
+    assert_failure(
+        &output,
+        "The draft was saved, but its UID could not be resolved; inspect the Drafts folder before retrying",
+    );
+
+    // Unknown: post-literal disconnect where the draft was not saved on the server.
+    for args in [
+        vec!["draft", "--to", "a@example.com", "--subject", "Unknown"],
+        vec!["reply", "4"],
+    ] {
+        let (output, server) = run_with_stdin(
+            base().append_mode(AppendMode::DisconnectAfterLiteral {
+                save_message: false,
+            }),
+            &args,
+            "Body",
+        );
+        assert_failure(
+            &output,
+            "The APPEND outcome is unknown after the connection was lost; inspect the Drafts folder before retrying",
+        );
+        assert_eq!(
+            server
+                .commands
+                .iter()
+                .filter(|c| c.starts_with("LOGIN "))
+                .count(),
+            2
+        );
+    }
+
+    // PreLiteralFailure: server rejects APPEND before `+`.
+    let (output, _) = run_with_stdin(
+        base().append_mode(AppendMode::PreLiteralNo("append refused".to_string())),
+        &["draft", "--to", "a@example.com", "--subject", "Refused"],
+        "Body",
+    );
+    assert_failure(
+        &output,
+        "Draft was not saved because APPEND failed before message upload",
+    );
+}
+
+#[test]
+fn status_all_accounts_aggregates_folders_and_totals() {
+    let mut s0 = State::new("IMAP4rev1")
+        .mailbox("INBOX", &[Some(1)], &[])
+        .special("[Gmail]", "\\Noselect")
+        .mailbox("Archive", &[Some(2)], &[]);
+    s0.status.insert(
+        "INBOX".into(),
+        r#"* STATUS "INBOX" (MESSAGES 4 UNSEEN 1 RECENT 0)"#.into(),
+    );
+    s0.status.insert(
+        "Archive".into(),
+        r#"* STATUS "Archive" (MESSAGES 6 UNSEEN 0 RECENT 1)"#.into(),
+    );
+
+    let mut s1 = State::new("IMAP4rev1")
+        .mailbox("INBOX", &[Some(1)], &[])
+        .mailbox("Broken", &[Some(2)], &[]);
+    s1.status.insert(
+        "INBOX".into(),
+        r#"* STATUS "INBOX" (MESSAGES 3 UNSEEN 2 RECENT 1)"#.into(),
+    );
+
+    let output = run_accounts(vec![s0, s1], &["status", "--all-accounts"]);
+    assert_success(&output);
+    let table = stdout(&output);
+    assert!(table.contains("Account"), "{table}");
+    assert!(table.contains("a0"), "{table}");
+    assert!(table.contains("a1"), "{table}");
+    assert!(table.contains("Archive"), "{table}");
+    assert!(table.contains("Broken"), "{table}");
+    assert!(table.contains('?'), "{table}");
+    let total_line = table.lines().find(|l| l.contains("Total")).unwrap();
+    assert!(
+        total_line.contains("13") && total_line.contains('3') && total_line.contains('2'),
+        "{total_line}"
+    );
+}
+
+#[test]
+fn quota_all_accounts_and_partial_capability_failure() {
+    let mut s0 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
+    s0.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 100 1000 MESSAGE 5 100)\r\n".into();
+    let mut s1 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
+    s1.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 800 1000)\r\n".into();
+
+    let output = run_accounts(vec![s0, s1], &["quota", "--all-accounts"]);
+    assert_success(&output);
+    let table = stdout(&output);
+    assert!(table.contains("Account"), "{table}");
+    assert!(table.contains("a0"), "{table}");
+    assert!(table.contains("a1"), "{table}");
+    assert!(table.contains("10.0%"), "{table}");
+    assert!(table.contains("80.0%"), "{table}");
+
+    let mut q0 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
+    q0.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 100 1000)\r\n".into();
+    let q1 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let output = run_accounts(vec![q0, q1], &["quota", "--all-accounts"]);
+    assert_failure(&output, "does not support QUOTA");
+    assert!(stderr(&output).contains("a1"), "{}", stderr(&output));
+}
+
+#[test]
+fn count_all_accounts_all_folders_reports_table_and_json() {
+    let accounts = || {
+        vec![
+            State::new("IMAP4rev1")
+                .mailbox("INBOX", &[Some(1)], &[message(1, "Hit A")])
+                .mailbox(
+                    "Work",
+                    &[Some(2)],
+                    &[message(2, "Hit B"), message(3, "Hit C")],
+                )
+                .special("Trash", "\\Trash"),
+            State::new("IMAP4rev1")
+                .mailbox("INBOX", &[Some(1)], &[message(1, "Hit D")])
+                .special("Junk", "\\Junk"),
+        ]
+    };
+
+    let output = run_accounts(
+        accounts(),
+        &[
+            "count",
+            "--all-accounts",
+            "--all-folders",
+            "--subject",
+            "Hit",
+        ],
+    );
+    assert_success(&output);
+    let table = stdout(&output);
+    assert!(table.contains("a0") && table.contains("a1"), "{table}");
+    assert!(table.contains("Work") && table.contains("Total"), "{table}");
+
+    let output = run_accounts(
+        accounts(),
+        &[
+            "count",
+            "--all-accounts",
+            "--all-folders",
+            "--subject",
+            "Hit",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["total"], 4);
+    assert_eq!(json["accounts"][0]["account"], "a0");
+    assert_eq!(json["accounts"][0]["total"], 3);
+    assert_eq!(json["accounts"][1]["account"], "a1");
+    assert_eq!(json["accounts"][1]["total"], 1);
+}
+
+#[test]
+fn mutating_commands_reject_all_accounts_without_connecting() {
+    for args in [
+        vec!["delete", "--all-accounts", "--yes"],
+        vec!["move", "--all-accounts", "--dest", "Archive", "--yes"],
+        vec!["export", "--all-accounts", "--yes"],
+        vec!["mark", "--all-accounts", "--read", "--yes"],
+        vec!["attachments", "--all-accounts", "1"],
+    ] {
+        let server = Server::start(State::new("IMAP4rev1 MOVE"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[[accounts]]\nname = \"a0\"\nhost = \"127.0.0.1\"\nport = {}\n\
+                 user = \"user@example.com\"\npass_env = \"SCRIPTED_PASS\"\n",
+                server.port
+            ),
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .current_dir(dir.path())
+            .arg("--config")
+            .arg(&path)
+            .args(&args)
+            .env("SCRIPTED_PASS", "secret")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let state = server.finish();
+        assert_failure(&output, "--all-accounts");
+        assert!(
+            state.commands.is_empty(),
+            "{args:?} connected: {:?}",
+            state.commands
+        );
+    }
+}
+
+#[test]
+fn uidplus_fallback_failure_after_store_before_expunge_reports_phase() {
+    let (output, state) = run(
+        inbox_with_target_and_deleted_neighbor("IMAP4rev1 UIDPLUS")
+            .fail("UID EXPUNGE", "expunge refused"),
+        &["delete", "--subject", "Target", "--yes"],
+    );
+    assert_failure(&output, "UID EXPUNGE failed after COPY and STORE");
+    assert_eq!(
+        mutations(&state.commands),
+        [
+            r#"UID COPY 7 "Trash""#,
+            r"UID STORE 7 +FLAGS (\Deleted)",
+            "UID EXPUNGE 7"
+        ]
+    );
+    assert_eq!(state.uids("Trash"), [1]);
+    assert_eq!(state.uids("INBOX"), [7, 9]);
+    let inbox = &state.mailboxes[state.find("INBOX").unwrap()];
+    assert!(inbox.messages.iter().find(|m| m.uid == 7).unwrap().deleted);
+}
+
+#[test]
+fn export_conflict_exits_with_partial_summary_and_preserves_existing() {
+    let m1 = message(1, "Already");
+    let m2 = message(2, "Fresh");
+    let m3 = message(3, "Conflict");
+    let state =
+        State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[m1.clone(), m2.clone(), m3.clone()]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("INBOX_1.eml"), &m1.raw).unwrap();
+    let conflicting =
+        b"From: other@example.com\r\nMessage-ID: <different@example.com>\r\n\r\nExisting\r\n";
+    std::fs::write(out.join("INBOX_3.eml"), conflicting).unwrap();
+
+    let (output, _) = run_in(state, dir.path(), &["export", "--yes", "-o", "out"]);
+    assert_failure(
+        &output,
+        "1 existing export file(s) hold a different message and were left unchanged (1 exported, 1 already exported)",
+    );
+    assert_eq!(std::fs::read(out.join("INBOX_1.eml")).unwrap(), m1.raw);
+    assert_eq!(std::fs::read(out.join("INBOX_2.eml")).unwrap(), m2.raw);
+    assert_eq!(std::fs::read(out.join("INBOX_3.eml")).unwrap(), conflicting);
+}
+
+#[test]
+fn attachments_save_rejects_invalid_duplicate_and_existing_destinations() {
+    let raw = b"From: sender@example.com\r\n\
+                To: user@example.com\r\n\
+                Subject: With attachment\r\n\
+                Date: Mon, 1 Apr 2026 10:00:00 +0000\r\n\
+                Message-ID: <att1@example.com>\r\n\
+                MIME-Version: 1.0\r\n\
+                Content-Type: multipart/mixed; boundary=b1\r\n\r\n\
+                --b1\r\n\
+                Content-Type: text/plain\r\n\r\n\
+                Hello\r\n\
+                --b1\r\n\
+                Content-Type: text/plain\r\n\
+                Content-Disposition: attachment; filename=\"report.txt\"\r\n\r\n\
+                new-report-bytes\r\n\
+                --b1--\r\n";
+    let state = || State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[raw_message(1, raw)]);
+
+    // Invalid part ID syntax rejected by clap before connecting.
+    let server = Server::start(state());
+    let dir = tempfile::tempdir().unwrap();
+    let output = slashmail(
+        server.port,
+        dir.path(),
+        &["attachments", "1", "--save", "--part", "0"],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(server.finish().commands.is_empty());
+
+    // Nonexistent part ID.
+    let (output, _) = run(state(), &["attachments", "1", "--save", "--part", "99"]);
+    assert_failure(&output, "Attachment part 99 not found");
+
+    // Duplicate part ID.
+    let (output, _) = run(
+        state(),
+        &["attachments", "1", "--save", "--part", "2", "--part", "2"],
+    );
+    assert_failure(&output, "Duplicate attachment part 2");
+
+    // Overwrite refusal without --force.
+    let out = dir.path().join("saved");
+    std::fs::create_dir_all(&out).unwrap();
+    let existing = out.join("report.txt");
+    std::fs::write(&existing, b"keep-existing").unwrap();
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &["attachments", "1", "--save", "-o", "saved"],
+    );
+    assert_failure(&output, "Attachment destination already exists");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+}
+
+#[test]
+fn completions_and_manpage_smoke_tests() {
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert_success(&output);
+        let text = stdout(&output);
+        assert!(text.contains("slashmail"), "{shell}: {text}");
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .arg("manpage")
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let man = stdout(&output);
+    assert!(man.contains(".TH slashmail"), "{man}");
+}
+
+#[test]
+fn non_tty_confirmation_prompts_fail_without_mutating() {
+    for args in [
+        vec!["delete", "--subject", "Target"],
+        vec!["move", "--subject", "Target", "--dest", "Archive"],
+        vec!["mark", "--subject", "Target", "--read"],
+        vec!["export", "--subject", "Target", "-o", "out"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(inbox_with_target_and_deleted_neighbor("IMAP4rev1 MOVE"));
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_slashmail"));
+        cmd.current_dir(dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["--host", "127.0.0.1", "--port", &server.port.to_string()])
+            .args(["-u", "user@example.com"])
+            .args(&args)
+            .env("SLASHMAIL_PASS", "secret")
+            .env_remove("SLASHMAIL_USER")
+            .stdin(Stdio::null());
+        // Detach from any controlling terminal/console so inquire cannot read `/dev/tty` or `CONIN$`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let output = cmd.output().unwrap();
+        let state = server.finish();
+        assert!(
+            !output.status.success(),
+            "{args:?} unexpectedly succeeded:\n{}",
+            stdout(&output)
+        );
+        assert!(
+            stderr(&output).starts_with("Error: "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            mutations(&state.commands).is_empty(),
+            "{args:?} mutated server: {:?}",
+            state.commands
+        );
+        assert!(!dir.path().join("out").exists(), "{args:?} created output");
+    }
 }

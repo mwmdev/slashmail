@@ -169,8 +169,23 @@ fn default_criteria(folder: &str) -> SearchCriteria {
     }
 }
 
-fn sleep_for_delivery() {
-    thread::sleep(Duration::from_millis(500));
+fn wait_for_delivery(user: &str, expected: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut session = imap_connect(user);
+    loop {
+        session.select("INBOX").unwrap();
+        let uids = session.uid_search("ALL").unwrap();
+        if uids.len() >= expected {
+            session.logout().unwrap();
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {expected} message(s) for {user} (got {})",
+            uids.len()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn slashmail_bin() -> String {
@@ -578,7 +593,7 @@ fn cli_saves_threaded_reply_without_changing_source_state_or_sending() {
     let mut cc_session = imap_connect(&cc);
     cc_session.logout().unwrap();
     send_email_with_cc(&sender_email, &owner, &cc, "Thread topic", "Original body");
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 1);
     create_drafts_folder(&owner);
 
     let mut owner_session = imap_connect(&owner);
@@ -668,7 +683,7 @@ fn cli_saves_attached_reply_without_copying_source_attachments_or_changing_sourc
         "source-secret.bin",
         b"source attachment bytes",
     );
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 1);
     create_drafts_folder(&owner);
 
     let mut owner_session = imap_connect(&owner);
@@ -878,7 +893,7 @@ fn search_empty_mailbox() {
 fn search_finds_seeded_email() {
     let user = unique_user();
     send_email(&user, "Hello World", "Test body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -897,7 +912,8 @@ fn cli_search_all_accounts_finds_messages_from_two_accounts() {
     let work = unique_user();
     send_email(&personal, "Shared report personal", "personal body");
     send_email(&work, "Shared report work", "work body");
-    sleep_for_delivery();
+    wait_for_delivery(&personal, 1);
+    wait_for_delivery(&work, 1);
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config.toml");
@@ -934,7 +950,8 @@ fn cli_count_all_accounts_reports_per_account_totals() {
     send_email(&personal, "Count report personal", "personal body");
     send_email(&work, "Count report work A", "work body");
     send_email(&work, "Count report work B", "work body");
-    sleep_for_delivery();
+    wait_for_delivery(&personal, 1);
+    wait_for_delivery(&work, 2);
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config.toml");
@@ -974,7 +991,8 @@ fn cli_read_all_accounts_prints_bodies_from_each_account() {
         "personal aggregate body",
     );
     send_email(&work, "Read aggregate work", "work aggregate body");
-    sleep_for_delivery();
+    wait_for_delivery(&personal, 1);
+    wait_for_delivery(&work, 1);
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config.toml");
@@ -1004,7 +1022,7 @@ fn search_by_subject() {
     send_email(&user, "Monthly Report January", "body");
     send_email(&user, "Monthly Report February", "body");
     send_email(&user, "Invoice #42", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 3);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1021,7 +1039,7 @@ fn search_by_from() {
     let user = unique_user();
     send_email_from("alice@localhost", &user, "From Alice", "body");
     send_email_from("bob@localhost", &user, "From Bob", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1039,7 +1057,7 @@ fn search_by_to() {
     let user = unique_user();
     let user_addr = user_email(&user);
     send_email_from("alice@localhost", &user, "For user", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1058,7 +1076,7 @@ fn search_by_cc() {
     let cc_user = unique_user();
     send_email_with_cc("alice@localhost", &user, &cc_user, "CC test", "body");
     send_email_from("alice@localhost", &user, "No CC", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1076,7 +1094,7 @@ fn search_by_seen_and_unseen() {
     let user = unique_user();
     send_email(&user, "Unread msg", "body");
     send_email(&user, "Read msg", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.select("INBOX").unwrap();
@@ -1121,7 +1139,7 @@ fn search_with_limit() {
     for i in 0..5 {
         send_email(&user, &format!("Message {i}"), "body");
     }
-    sleep_for_delivery();
+    wait_for_delivery(&user, 5);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1140,7 +1158,7 @@ fn search_by_larger_and_smaller() {
     let large_body = "x".repeat(10_000);
     send_email(&user, "Small msg", small_body);
     send_email(&user, "Large msg", &large_body);
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1170,7 +1188,7 @@ fn search_by_larger_and_smaller() {
 fn search_by_date_range() {
     let user = unique_user();
     send_email(&user, "Recent email", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
 
@@ -1226,7 +1244,7 @@ fn delete_moves_to_trash() {
     let user = unique_user();
     send_email(&user, "Delete me 1", "body");
     send_email(&user, "Delete me 2", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Trash").unwrap();
@@ -1250,7 +1268,7 @@ fn delete_dry_run() {
     let user = unique_user();
     send_email(&user, "Keep me 1", "body");
     send_email(&user, "Keep me 2", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
 
@@ -1272,7 +1290,7 @@ fn delete_dry_run() {
 fn move_to_folder() {
     let user = unique_user();
     send_email(&user, "Move me", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1297,7 +1315,7 @@ fn count_via_uid_search() {
     for i in 0..3 {
         send_email(&user, &format!("Count test {i}"), "body");
     }
-    sleep_for_delivery();
+    wait_for_delivery(&user, 3);
 
     let mut session = imap_connect(&user);
 
@@ -1316,7 +1334,7 @@ fn status_command() {
     let user = unique_user();
     send_email(&user, "Status one", "body");
     send_email(&user, "Status two", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
     let mut session = imap_connect(&user);
     // GreenMail does not escape quotes or backslashes in LIST responses;
     // tests/scripted_cli.rs covers those names.
@@ -1346,22 +1364,22 @@ fn status_command() {
 fn export_creates_eml_files() {
     let user = unique_user();
     send_email(&user, "Export Test", "export body content");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
     let messages = search::search(&mut session, &mut criteria).unwrap();
     assert_eq!(messages.len(), 1);
 
-    let temp_dir = std::env::temp_dir().join(format!("slashmail_export_{user}"));
+    let temp_dir = tempfile::tempdir().unwrap();
     let (exported, skipped) =
-        export::export_messages(&mut session, &messages, "INBOX", &temp_dir, false).unwrap();
+        export::export_messages(&mut session, &messages, "INBOX", temp_dir.path(), false).unwrap();
 
     assert_eq!(exported, 1);
     assert_eq!(skipped, 0);
 
     // Verify .eml file exists and contains expected content
-    let entries: Vec<_> = std::fs::read_dir(&temp_dir)
+    let entries: Vec<_> = std::fs::read_dir(temp_dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .collect();
@@ -1371,8 +1389,6 @@ fn export_creates_eml_files() {
     let content = std::fs::read_to_string(entries[0].path()).unwrap();
     assert!(content.contains("Export Test"));
 
-    // Cleanup
-    let _ = std::fs::remove_dir_all(&temp_dir);
     session.logout().unwrap();
 }
 
@@ -1381,7 +1397,7 @@ fn export_multiple_folders_uid_collision() {
     let user = unique_user();
     send_email(&user, "Inbox export msg", "inbox body");
     send_email(&user, "Archive export msg", "archive body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1403,11 +1419,12 @@ fn export_multiple_folders_uid_collision() {
     let all_messages = search::search(&mut session, &mut all_criteria).unwrap();
     assert_eq!(all_messages.len(), 2);
 
-    let temp_dir = std::env::temp_dir().join(format!("slashmail_multi_{user}"));
+    let temp_dir = tempfile::tempdir().unwrap();
 
     // Export all — both messages should be exported even if UIDs collide
     let (exported, skipped) =
-        export::export_messages(&mut session, &all_messages, "INBOX", &temp_dir, false).unwrap();
+        export::export_messages(&mut session, &all_messages, "INBOX", temp_dir.path(), false)
+            .unwrap();
 
     assert_eq!(
         exported + skipped,
@@ -1416,7 +1433,7 @@ fn export_multiple_folders_uid_collision() {
     );
 
     // Count actual .eml files on disk — folder-prefixed filenames prevent UID collisions
-    let entries: Vec<_> = std::fs::read_dir(&temp_dir)
+    let entries: Vec<_> = std::fs::read_dir(temp_dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "eml"))
@@ -1426,7 +1443,6 @@ fn export_multiple_folders_uid_collision() {
         2,
         "Both messages should exist as separate files"
     );
-    let _ = std::fs::remove_dir_all(&temp_dir);
     session.logout().unwrap();
 }
 
@@ -1436,7 +1452,7 @@ fn export_multiple_folders_uid_collision() {
 fn move_to_nonexistent_folder_fails() {
     let user = unique_user();
     send_email(&user, "Move fail test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1466,7 +1482,7 @@ fn move_to_nonexistent_folder_fails() {
 fn delete_to_nonexistent_trash_fails() {
     let user = unique_user();
     send_email(&user, "Delete fail test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1486,7 +1502,7 @@ fn delete_to_nonexistent_trash_fails() {
 fn resolve_folder_returns_error_for_missing_folder() {
     let user = unique_user();
     send_email(&user, "Folder check test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let result = search::resolve_folder(&mut session, "NoSuchFolder");
@@ -1504,7 +1520,7 @@ fn resolve_folder_returns_error_for_missing_folder() {
 fn resolve_folder_returns_the_listed_name() {
     let user = unique_user();
     send_email(&user, "Subfolder check test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1525,7 +1541,7 @@ fn resolve_folder_returns_the_listed_name() {
 fn search_nonexistent_folder_gives_helpful_error() {
     let user = unique_user();
     send_email(&user, "Bad folder test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("DoesNotExist");
@@ -1546,7 +1562,7 @@ fn search_nonexistent_folder_gives_helpful_error() {
 fn mark_as_read() {
     let user = unique_user();
     send_email(&user, "Mark read test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1586,7 +1602,7 @@ fn cli_sets_and_clears_flagged_state_with_filters() {
         "Weekly CLI flag control",
         "control",
     );
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let tmp = tempfile::tempdir().unwrap();
     let config = tmp.path().join("config.toml");
@@ -1675,7 +1691,7 @@ fn cli_sets_and_clears_flagged_state_with_filters() {
 fn mark_as_flagged() {
     let user = unique_user();
     send_email(&user, "Flag test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1705,7 +1721,7 @@ fn mark_as_flagged() {
 fn mark_unread_removes_seen() {
     let user = unique_user();
     send_email(&user, "Unread test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1739,7 +1755,7 @@ fn search_all_folders_with_subject_filter() {
     send_email(&user, "Report Q1", "body");
     send_email(&user, "Invoice 42", "body");
     send_email(&user, "Report Q2", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 3);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1780,7 +1796,7 @@ fn delete_all_folders() {
     let user = unique_user();
     send_email(&user, "Inbox delete all", "body");
     send_email(&user, "Archive delete all", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1819,7 +1835,7 @@ fn delete_all_folders() {
 fn mark_combined_flags() {
     let user = unique_user();
     send_email(&user, "Combo flag test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1856,7 +1872,7 @@ fn search_all_folders() {
     let user = unique_user();
     send_email(&user, "Inbox msg", "body");
     send_email(&user, "To archive", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -1903,7 +1919,7 @@ fn search_all_folders_skips_trash() {
     let user = unique_user();
     send_email(&user, "Keep me", "body");
     send_email(&user, "Trash me", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Trash").unwrap();
@@ -1943,7 +1959,7 @@ fn search_by_body() {
         "The quick brown fox jumps over the lazy dog",
     );
     send_email(&user, "Body test B", "Nothing interesting here");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -1960,7 +1976,7 @@ fn search_by_body() {
 fn search_by_text() {
     let user = unique_user();
     send_email(&user, "Text test msg", "Unique payload xylophone");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
 
@@ -1986,7 +2002,7 @@ fn search_by_text() {
 fn export_skip_and_force_existing() {
     let user = unique_user();
     send_email(&user, "Export existing test", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -2021,7 +2037,7 @@ fn read_displays_message_content() {
         "Read test subject",
         "This is the body text for reading",
     );
-    sleep_for_delivery();
+    wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -2040,7 +2056,7 @@ fn read_fetches_from_explicit_non_default_folder() {
     let user = unique_user();
     send_email(&user, "Inbox read fallback", "inbox body");
     send_email(&user, "Archive read fallback", "archive body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.create("Archive").unwrap();
@@ -2079,7 +2095,7 @@ fn search_by_flagged() {
     let user = unique_user();
     send_email(&user, "Flagged msg", "body");
     send_email(&user, "Normal msg", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.select("INBOX").unwrap();
@@ -2112,7 +2128,7 @@ fn search_by_answered() {
     let user = unique_user();
     send_email(&user, "Answered msg", "body");
     send_email(&user, "Unanswered msg", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.select("INBOX").unwrap();
@@ -2137,7 +2153,7 @@ fn search_by_draft() {
     let user = unique_user();
     send_email(&user, "Draft msg", "body");
     send_email(&user, "Normal msg", "body");
-    sleep_for_delivery();
+    wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
     session.select("INBOX").unwrap();
@@ -2166,7 +2182,7 @@ fn search_size_range() {
     send_email(&user, "Tiny msg", tiny_body);
     send_email(&user, "Medium msg", &medium_body);
     send_email(&user, "Large msg", &large_body);
-    sleep_for_delivery();
+    wait_for_delivery(&user, 3);
 
     let mut session = imap_connect(&user);
     let mut criteria = default_criteria("INBOX");
@@ -2194,7 +2210,7 @@ fn cli_lists_and_saves_received_attachments() {
         "body",
         &[("résumé.bin", &binary), ("résumé.bin", &[])],
     );
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 1);
 
     let mut session = imap_connect(&owner);
     let (uid, source_raw, source_flags) = only_message_in(&mut session, "INBOX");
@@ -2326,7 +2342,7 @@ fn cli_sanitizes_received_attachment_paths_without_mutating_source() {
         "body",
         &[("../escape.bin", bytes)],
     );
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 1);
 
     let mut session = imap_connect(&owner);
     let (uid, source_raw, source_flags) = only_message_in(&mut session, "INBOX");
@@ -2433,7 +2449,7 @@ fn cli_search_json_reports_thread_ids_and_flags() {
             .body("follow".to_string())
             .unwrap(),
     );
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 2);
 
     let mut session = imap_connect(&owner);
     let root_uid = uid_with_subject(&mut session, "Root topic");
@@ -2493,7 +2509,7 @@ fn cli_read_uid_json_returns_exact_message_without_marking_seen() {
         &[("screenshot.png", b"\x89PNG-bytes")],
     );
     send_email(&owner, "Same subject", "other body");
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 2);
 
     let mut session = imap_connect(&owner);
     let messages = search::search(&mut session, &mut default_criteria("INBOX")).unwrap();
@@ -2552,7 +2568,7 @@ fn cli_read_uid_json_returns_exact_message_without_marking_seen() {
 fn cli_draft_and_reply_json_receipts_identify_the_saved_drafts() {
     let owner = unique_user();
     send_email(&owner, "Please advise", "question");
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 1);
     create_drafts_folder(&owner);
     let mut session = imap_connect(&owner);
     let source_uid = uid_with_subject(&mut session, "Please advise");
@@ -2637,7 +2653,7 @@ fn cli_move_selects_by_recipient_filter_and_moves_to_dest() {
         "Addressed to other",
         "body",
     );
-    sleep_for_delivery();
+    wait_for_delivery(&owner, 2);
     let mut session = imap_connect(&owner);
     session.create("Archive").unwrap();
     let dir = tempfile::tempdir().unwrap();
