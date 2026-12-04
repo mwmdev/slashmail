@@ -4,40 +4,12 @@ use anyhow::{bail, Context, Result};
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, Color, Table};
-use indicatif::{ProgressBar, ProgressStyle};
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use zeroize::Zeroize;
-
-struct SpinnerGuard(ProgressBar);
-
-impl SpinnerGuard {
-    fn new(msg: &str) -> Self {
-        let pb = ProgressBar::new_spinner();
-        pb.set_style(
-            ProgressStyle::default_spinner()
-                .template("{spinner:.cyan} {msg}")
-                .unwrap(),
-        );
-        pb.set_message(msg.to_string());
-        pb.enable_steady_tick(Duration::from_millis(80));
-        Self(pb)
-    }
-
-    fn finish_and_clear(self) {
-        // Drop clears the spinner.
-    }
-}
-
-impl Drop for SpinnerGuard {
-    fn drop(&mut self) {
-        self.0.finish_and_clear();
-    }
-}
 
 #[derive(Parser)]
 #[command(
@@ -1036,7 +1008,7 @@ fn cmd_attachments(
     default_folder: &str,
 ) -> Result<()> {
     let folder = args.folder.as_deref().unwrap_or(default_folder);
-    let sp = SpinnerGuard::new(&format!("Inspecting attachments for UID {}...", args.uid));
+    let sp = display::spinner(&format!("Inspecting attachments for UID {}...", args.uid));
     let attachments =
         fetch_source_message(session, folder, args.uid).and_then(|(shown, raw)| {
             attachment::attachments_from_message(&raw, if args.save { &args.part } else { &[] })
@@ -1047,7 +1019,7 @@ fn cmd_attachments(
                     )
                 })
         })?;
-    sp.finish_and_clear();
+    sp.finish();
 
     if !args.save {
         if args.json {
@@ -1104,7 +1076,7 @@ where
         .with_context(|| format!("Account '{}'", safe_label(account)))?;
     let mut pass = get_password_for_account(account)?;
 
-    let sp = SpinnerGuard::new(&format!("Connecting to {}...", safe_label(account)));
+    let sp = display::spinner(&format!("Connecting to {}...", safe_label(account)));
     let session_result = connection::connect(
         &account.host,
         account.port,
@@ -1113,7 +1085,7 @@ where
         &pass,
     )
     .with_context(|| format!("Account '{}'", safe_label(account)));
-    sp.finish_and_clear();
+    sp.finish();
 
     // Clear password from memory on both success and error paths.
     pass.zeroize();
@@ -1152,11 +1124,11 @@ fn search_accounts(
 
     for account in accounts {
         let mut messages = with_account_session(account, |session| {
-            let sp = SpinnerGuard::new(&format!("Searching {}...", safe_label(account)));
+            let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
             let mut criteria = filter.to_criteria(limit, &account.default_folder);
             criteria.client_order = accounts.len() > 1;
             let messages = search::search(session, &mut criteria)?;
-            sp.finish_and_clear();
+            sp.finish();
             Ok(messages)
         })?;
         tag_messages(&mut messages, account);
@@ -1292,9 +1264,9 @@ fn cmd_quota_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Resul
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = SpinnerGuard::new(&format!("Fetching quota for {}...", safe_label(account)));
+            let sp = display::spinner(&format!("Fetching quota for {}...", safe_label(account)));
             let result = fetch_quota_rows(session, account)?;
-            sp.finish_and_clear();
+            sp.finish();
             Ok(result)
         })?;
         rows.append(&mut account_rows);
@@ -1402,12 +1374,12 @@ fn cmd_status_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Resu
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = SpinnerGuard::new(&format!(
+            let sp = display::spinner(&format!(
                 "Fetching folder status for {}...",
                 safe_label(account)
             ));
             let result = fetch_status_rows(session, account)?;
-            sp.finish_and_clear();
+            sp.finish();
             Ok(result)
         })?;
         rows.append(&mut account_rows);
@@ -1427,9 +1399,9 @@ fn cmd_export(
     account_name: Option<&str>,
 ) -> Result<()> {
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
-    let sp = SpinnerGuard::new("Searching...");
+    let sp = display::spinner("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
-    sp.finish_and_clear();
+    sp.finish();
     if let Some(account) = account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
@@ -1464,10 +1436,10 @@ fn cmd_export(
         }
     }
 
-    let sp = SpinnerGuard::new("Exporting...");
+    let sp = display::spinner("Exporting...");
     let (exported, skipped) =
         export::export_messages(session, &messages, &criteria.folder, &out_dir, args.force)?;
-    sp.finish_and_clear();
+    sp.finish();
 
     print!(
         "Exported {exported} message(s) to {}",
@@ -1536,9 +1508,9 @@ fn cmd_mark(
     validate_mark_flags(args.read, args.unread, args.set_flagged, args.clear_flagged)?;
 
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
-    let sp = SpinnerGuard::new("Searching...");
+    let sp = display::spinner("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
-    sp.finish_and_clear();
+    sp.finish();
     if let Some(account) = account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
@@ -1580,7 +1552,7 @@ fn cmd_mark(
     // Validate every row's mailbox identity before any mutation.
     let groups = search::group_message_uids(&messages, &criteria.folder)?;
 
-    let sp = SpinnerGuard::new("Updating flags...");
+    let sp = display::spinner("Updating flags...");
 
     let mut total = 0usize;
     let mut update_groups = || -> Result<()> {
@@ -1618,7 +1590,7 @@ fn cmd_mark(
         Ok(())
     };
     update_groups()?;
-    sp.finish_and_clear();
+    sp.finish();
 
     println!("Updated {total} message(s).");
     delete::report_vanished(messages.len(), total);
@@ -1890,9 +1862,9 @@ fn cmd_count_accounts(accounts: &[config::ResolvedAccount], args: &CountArgs) ->
     let mut rows = Vec::new();
     for account in accounts {
         let mut account_rows = with_account_session(account, |session| {
-            let sp = SpinnerGuard::new(&format!("Counting {}...", safe_label(account)));
+            let sp = display::spinner(&format!("Counting {}...", safe_label(account)));
             let result = count_rows_for_account(session, account, args)?;
-            sp.finish_and_clear();
+            sp.finish();
             Ok(result)
         })?;
         rows.append(&mut account_rows);
@@ -1930,9 +1902,9 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
             criteria.uid = args.uid;
             criteria.client_order = accounts.len() > 1;
 
-            let sp = SpinnerGuard::new(&format!("Searching {}...", safe_label(account)));
+            let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
             let mut account_messages = search::search(session, &mut criteria)?;
-            sp.finish_and_clear();
+            sp.finish();
             if let Some(uid) = args.uid {
                 if account_messages.is_empty() {
                     bail!(
@@ -1944,9 +1916,9 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
 
             tag_messages(&mut account_messages, account);
 
-            let sp = SpinnerGuard::new(&format!("Fetching from {}...", safe_label(account)));
+            let sp = display::spinner(&format!("Fetching from {}...", safe_label(account)));
             let fetched = read::fetch_message_bodies(session, &account_messages, &criteria.folder)?;
-            sp.finish_and_clear();
+            sp.finish();
 
             Ok((account_messages, fetched, criteria.folder))
         })?;
@@ -2204,6 +2176,7 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn draft_account() -> config::ResolvedAccount {
         config::ResolvedAccount {
@@ -3156,8 +3129,8 @@ mod tests {
 
     #[test]
     fn spinner_guard_clears_without_panic() {
-        let sp = SpinnerGuard::new("Working...");
-        sp.finish_and_clear();
-        let _dropped = SpinnerGuard::new("Dropped early...");
+        let sp = display::spinner("Working...");
+        sp.finish();
+        let _dropped = display::spinner("Dropped early...");
     }
 }

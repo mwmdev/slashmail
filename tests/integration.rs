@@ -1271,6 +1271,7 @@ fn delete_dry_run() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
+    session.create("Trash").unwrap();
 
     let mut criteria = default_criteria("INBOX");
     delete::delete(&mut session, &mut criteria, "Trash", true, true).unwrap();
@@ -2074,9 +2075,10 @@ fn read_fetches_from_explicit_non_default_folder() {
     criteria.subject = Some("Archive read fallback".to_string());
     let messages = search::search(&mut session, &mut criteria).unwrap();
     assert_eq!(messages.len(), 1);
-    assert!(
-        messages[0].folder.is_none(),
-        "single-folder search rows intentionally omit folder metadata"
+    assert_eq!(
+        messages[0].folder.as_deref(),
+        Some("Archive"),
+        "single-folder search rows preserve the resolved server folder name"
     );
 
     let bodies = read::fetch_message_bodies(&mut session, &messages, "Archive").unwrap();
@@ -2708,6 +2710,7 @@ fn cli_terminal_output_is_inert_while_json_and_export_keep_original_data() {
     )
     .into_bytes();
     let mut session = imap_connect(&owner);
+    session.create("Trash").unwrap();
     append_raw(&mut session, "INBOX", &raw);
     let dir = tempfile::tempdir().unwrap();
     let is_inert = |text: &str| {

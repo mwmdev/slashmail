@@ -264,8 +264,7 @@ Pass an attachment's `part` to `attachments --save --part`.
 
 ### JSON output schemas
 
-Each `search --json` row contains `uid`, `folder` (the server's listed folder
-name with `--all-folders`, or `null` for single-folder searches), `from`,
+Each `search --json` row contains `uid`, `folder` (always the non-null server folder name), `from`,
 `subject`, `date`, `timestamp`, `size`, the thread identifiers `message_id` (or
 `null`), `in_reply_to`, and `references` (arrays of angle-bracketed IDs), and the
 `seen`, `answered`, and `flagged` booleans. Rows include `account` when a named
