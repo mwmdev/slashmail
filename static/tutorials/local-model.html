@@ -27,8 +27,10 @@
   <link rel="canonical" href="https://www.slashmail.io/tutorials/local-model.html">
   <link rel="icon" href="../favicon.ico" sizes="48x48">
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="../fonts/instrument-sans-latin-wdth-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="../fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="../styles.css?v=0.8.1-4">
+  <link rel="preload" href="../fonts/ibm-plex-mono-500-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="../styles.css?v=0.8.2-1">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -38,20 +40,23 @@
       <span class="wordmark-mark" aria-hidden="true">/</span>slashmail
     </a>
     <nav aria-label="Primary navigation">
-      <a class="nav-secondary" href="../index.html#how-it-works">How it works</a>
-      <a class="nav-secondary" href="../index.html#use-cases">Use cases</a>
-      <a class="nav-secondary" href="../index.html#commands">Commands</a>
-      <a class="nav-secondary" href="../index.html#privacy">Privacy</a>
-      <div class="nav-menu">
-        <button class="nav-menu-button is-current" type="button" aria-expanded="false" aria-controls="tutorials-menu">Tutorials<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
-        <ul class="nav-submenu" id="tutorials-menu">
-          <li><a href="gmail.html">Set up Gmail</a></li>
-          <li><a href="proton-bridge.html">Set up Proton Mail Bridge</a></li>
-          <li><a href="ai-agent.html">Use an AI agent</a></li>
-          <li><a href="local-model.html" aria-current="page">Use a local model</a></li>
-        </ul>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav-links" aria-label="Toggle navigation menu">Menu<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg></button>
+      <div class="nav-links" id="primary-nav-links">
+        <a class="nav-secondary" href="../index.html#how-it-works">How it works</a>
+        <a class="nav-secondary" href="../index.html#use-cases">Use cases</a>
+        <a class="nav-secondary" href="../index.html#commands">Commands</a>
+        <a class="nav-secondary" href="../index.html#privacy">Privacy</a>
+        <div class="nav-menu">
+          <button class="nav-menu-button is-current" type="button" aria-expanded="false" aria-controls="tutorials-menu">Tutorials<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
+          <ul class="nav-submenu" id="tutorials-menu">
+            <li><a href="gmail.html">Set up Gmail</a></li>
+            <li><a href="proton-bridge.html">Set up Proton Mail Bridge</a></li>
+            <li><a href="ai-agent.html">Use an AI agent</a></li>
+            <li><a href="local-model.html" aria-current="page">Use a local model</a></li>
+          </ul>
+        </div>
+        <a class="nav-secondary cta-button-outline" href="../index.html#demo">Watch the demo</a>
       </div>
-      <a class="nav-secondary cta-button-outline" href="../index.html#demo">Watch the demo</a>
       <a class="cta-button cta-button-sm" href="../index.html#get-started">Get started</a>
     </nav>
   </header>
@@ -244,18 +249,7 @@ Cordialement,</pre>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
   </a>
 
-  <script src="../site.js?v=0.8.1-3"></script>
-  <script>
-    const runnerTutorial = document.getElementById('local-model');
-    const runnerButtons = [...runnerTutorial.querySelectorAll('[data-runner-choice]')];
-
-    function showRunner(runner) {
-      runnerTutorial.dataset.runner = runner;
-      runnerButtons.forEach((button) => button.setAttribute('aria-pressed', button.dataset.runnerChoice === runner));
-    }
-
-    runnerButtons.forEach((button) => button.addEventListener('click', () => showRunner(button.dataset.runnerChoice)));
-    showRunner('ollama');
-  </script>
+  <script src="../site.js?v=0.8.2-1" defer></script>
+  <script src="../local-model.js?v=0.8.2-1" defer></script>
 </body>
 </html>

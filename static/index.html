@@ -32,6 +32,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "slashmail",
+    "softwareVersion": "0.8.2",
     "description": "Free, open-source command-line email client for IMAP. Search, read, draft, and clean up email from your terminal or your AI agent. It never sends mail.",
     "url": "https://www.slashmail.io/",
     "applicationCategory": "DeveloperApplication",
@@ -44,8 +45,10 @@
     "sameAs": ["https://github.com/mwmdev/slashmail", "https://crates.io/crates/slashmail"]
   }
   </script>
+  <link rel="preload" href="fonts/instrument-sans-latin-wdth-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=0.8.1-4">
+  <link rel="preload" href="fonts/ibm-plex-mono-500-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css?v=0.8.2-1">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -55,20 +58,23 @@
       <span class="wordmark-mark" aria-hidden="true">/</span>slashmail
     </a>
     <nav aria-label="Primary navigation">
-      <a class="nav-secondary" href="#how-it-works">How it works</a>
-      <a class="nav-secondary" href="#use-cases">Use cases</a>
-      <a class="nav-secondary" href="#commands">Commands</a>
-      <a class="nav-secondary" href="#privacy">Privacy</a>
-      <div class="nav-menu">
-        <button class="nav-menu-button" type="button" aria-expanded="false" aria-controls="tutorials-menu">Tutorials<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
-        <ul class="nav-submenu" id="tutorials-menu">
-          <li><a href="tutorials/gmail.html">Set up Gmail</a></li>
-          <li><a href="tutorials/proton-bridge.html">Set up Proton Mail Bridge</a></li>
-          <li><a href="tutorials/ai-agent.html">Use an AI agent</a></li>
-          <li><a href="tutorials/local-model.html">Use a local model</a></li>
-        </ul>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav-links" aria-label="Toggle navigation menu">Menu<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/></svg></button>
+      <div class="nav-links" id="primary-nav-links">
+        <a class="nav-secondary" href="#how-it-works">How it works</a>
+        <a class="nav-secondary" href="#use-cases">Use cases</a>
+        <a class="nav-secondary" href="#commands">Commands</a>
+        <a class="nav-secondary" href="#privacy">Privacy</a>
+        <div class="nav-menu">
+          <button class="nav-menu-button" type="button" aria-expanded="false" aria-controls="tutorials-menu">Tutorials<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>
+          <ul class="nav-submenu" id="tutorials-menu">
+            <li><a href="tutorials/gmail.html">Set up Gmail</a></li>
+            <li><a href="tutorials/proton-bridge.html">Set up Proton Mail Bridge</a></li>
+            <li><a href="tutorials/ai-agent.html">Use an AI agent</a></li>
+            <li><a href="tutorials/local-model.html">Use a local model</a></li>
+          </ul>
+        </div>
+        <a class="nav-secondary cta-button-outline" href="#demo">Watch the demo</a>
       </div>
-      <a class="nav-secondary cta-button-outline" href="#demo">Watch the demo</a>
       <a class="cta-button cta-button-sm" href="#get-started">Get started</a>
     </nav>
   </header>
@@ -86,7 +92,10 @@
       <div class="terminal-shell" aria-label="Slashmail terminal examples">
         <div class="terminal-bar">
           <span>~/mail</span>
-          <span class="terminal-state">connected</span>
+          <div class="terminal-bar-actions">
+            <span class="terminal-state">connected</span>
+            <button class="terminal-pause" type="button" aria-pressed="false" aria-label="Pause terminal examples">Pause</button>
+          </div>
         </div>
         <div class="terminal-body">
           <section class="terminal-slide" id="terminal-slide-status" role="tabpanel" aria-labelledby="terminal-tab-status">
@@ -245,13 +254,22 @@ user = "<!--email_off-->you@gmail.com<!--/email_off-->"</code></pre>
 
     <section class="video-section" id="demo" aria-label="Demo video">
       <figure class="agent-video">
-        <button class="agent-video-play" type="button" aria-label="Play the demo video, 1 minute">
-          <img src="media/slashmail-agent-demo-2-poster.webp" width="1280" height="720" alt="Video still: Talk to your inbox with slashmail" loading="lazy">
-          <span class="agent-video-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>
-          </span>
-          <span class="agent-video-label">Watch the demo <span>1:00</span></span>
-        </button>
+        <div class="agent-video-frame">
+          <button class="agent-video-play" type="button" aria-label="Play the demo video, 1 minute">
+            <img src="media/slashmail-agent-demo-2-poster.webp" width="1280" height="720" alt="Video still: Talk to your inbox with slashmail" loading="lazy">
+            <span class="agent-video-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg>
+            </span>
+            <span class="agent-video-label">Watch the demo <span>1:00</span></span>
+          </button>
+          <noscript>
+            <video controls preload="metadata" poster="media/slashmail-agent-demo-2-poster.webp" aria-label="Slashmail agent demo">
+              <source src="media/slashmail-agent-demo-2.webm" type="video/webm">
+              <source src="media/slashmail-agent-demo-2.mp4" type="video/mp4">
+              <track kind="captions" src="media/slashmail-agent-demo-2.vtt" srclang="en" label="English" default>
+            </video>
+          </noscript>
+        </div>
       </figure>
     </section>
 
@@ -266,10 +284,11 @@ user = "<!--email_off-->you@gmail.com<!--/email_off-->"</code></pre>
         <div class="map-zone is-local">
           <p class="map-zone-label">Your machine</p>
           <ul class="map-actors" aria-label="Who runs slashmail">
-            <li tabindex="0" data-command="search --unseen" data-folder="0"><span class="map-glyph" aria-hidden="true">$</span>You, in a terminal</li>
-            <li tabindex="0" data-command="export --since 1d" data-folder="1"><span class="map-glyph" aria-hidden="true">#!</span>Scripts and cron jobs</li>
-            <li tabindex="0" data-command="reply 1842" data-folder="2"><span class="map-glyph" aria-hidden="true">AI</span>Coding agents with the skill</li>
+            <li><button class="map-actor" type="button" aria-pressed="false" data-command="search --unseen" data-folder="0"><span class="map-glyph" aria-hidden="true">$</span>You, in a terminal</button></li>
+            <li><button class="map-actor" type="button" aria-pressed="false" data-command="export --since 1d" data-folder="1"><span class="map-glyph" aria-hidden="true">#!</span>Scripts and cron jobs</button></li>
+            <li><button class="map-actor" type="button" aria-pressed="false" data-command="reply 1842" data-folder="2"><span class="map-glyph" aria-hidden="true">AI</span>Coding agents with the skill</button></li>
           </ul>
+          <p class="sr-only map-status" aria-live="polite"></p>
           <div class="map-fan" aria-hidden="true">
             <svg viewBox="0 0 100 120" preserveAspectRatio="none" focusable="false">
               <path d="M0 20 C 50 20 40 60 100 60"/>
@@ -353,13 +372,13 @@ user = "<!--email_off-->you@gmail.com<!--/email_off-->"</code></pre>
 <p class="ga-cmd">
 <span class="prompt">$</span> <code>slashmail search --all-accounts --all-folders --subject "invoice" --since 3m</code>
 </p>
-<pre class="ga-out">┌──────┬──────────┬─────────┬──────────────────┬──────────────┬──────┐
-│  UID ┆ Account  ┆ Folder  ┆ From             ┆ Subject      ┆ Size │
-╞══════╪══════════╪═════════╪══════════════════╪══════════════╪══════╡
-│ 2041 ┆ work     ┆ INBOX   ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 2041 ┆  48K │
-│ 1977 ┆ work     ┆ Archive ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 1977 ┆  51K │
-│  388 ┆ personal ┆ INBOX   ┆ <!--email_off-->hello@fiber.net<!--/email_off-->  ┆ Your invoice ┆  22K │
-└──────┴──────────┴─────────┴──────────────────┴──────────────┴──────┘
+<pre class="ga-out">┌──────┬──────────┬─────────┬──────────────────┬──────────────┬────────┬──────┐
+│  UID ┆ Account  ┆ Folder  ┆ From             ┆ Subject      ┆ Date   ┆ Size │
+╞══════╪══════════╪═════════╪══════════════════╪══════════════╪════════╪══════╡
+│ 2041 ┆ work     ┆ INBOX   ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 2041 ┆ 18 Jul ┆  48K │
+│ 1977 ┆ work     ┆ Archive ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 1977 ┆ 12 Jul ┆  51K │
+│  388 ┆ personal ┆ INBOX   ┆ <!--email_off-->hello@fiber.net<!--/email_off-->  ┆ Your invoice ┆ 9 Jul  ┆  22K │
+└──────┴──────────┴─────────┴──────────────────┴──────────────┴────────┴──────┘
 3 message(s)</pre>
 </div>
 <div class="ga-panel" role="tabpanel" id="ga-panel-attachments" aria-labelledby="ga-tab-attachments" hidden>
@@ -384,12 +403,20 @@ Exported 12 message(s) to ./invoice-backup</pre>
 </p>
 <pre class="ga-out">[
   {
-    "uid": 2213,
     "account": "work",
+    "uid": 2213,
     "folder": "INBOX",
     "from": "Dana Kim &lt;<!--email_off-->dana@client.io<!--/email_off-->&gt;",
     "subject": "Revised timeline",
-    "answered": false
+    "date": "Mon, 27 Jul 2026 09:14:22 +0200",
+    "timestamp": 1785136462,
+    "size": 14320,
+    "message_id": "&lt;rev-2213@client.io&gt;",
+    "in_reply_to": [],
+    "references": [],
+    "seen": false,
+    "answered": false,
+    "flagged": false
   }
 ]</pre>
 <p class="ga-dest is-local">Shown on your machine</p>
@@ -398,13 +425,13 @@ Exported 12 message(s) to ./invoice-backup</pre>
 <p class="ga-cmd">
 <span class="prompt">$</span> <code>slashmail move --from "notifications@" --before 1m --dest Archive --dry-run</code>
 </p>
-<pre class="ga-out">┌──────┬──────────────────────────┬───────────────────────┬──────┐
-│  UID ┆ From                     ┆ Subject               ┆ Size │
-╞══════╪══════════════════════════╪═══════════════════════╪══════╡
-│ 1502 ┆ <!--email_off-->notifications@github.com<!--/email_off--> ┆ [slashmail] CI passed ┆   9K │
-│ 1488 ┆ <!--email_off-->notifications@linear.app<!--/email_off--> ┆ Weekly digest         ┆  31K │
-│ 1460 ┆ <!--email_off-->notifications@github.com<!--/email_off--> ┆ [slashmail] New issue ┆  12K │
-└──────┴──────────────────────────┴───────────────────────┴──────┘
+<pre class="ga-out">┌──────┬──────────────────────────┬───────────────────────┬────────┬──────┐
+│  UID ┆ From                     ┆ Subject               ┆ Date   ┆ Size │
+╞══════╪══════════════════════════╪═══════════════════════╪════════╪══════╡
+│ 1502 ┆ <!--email_off-->notifications@github.com<!--/email_off--> ┆ [slashmail] CI passed ┆ 14 Jun ┆   9K │
+│ 1488 ┆ <!--email_off-->notifications@linear.app<!--/email_off--> ┆ Weekly digest         ┆ 11 Jun ┆  31K │
+│ 1460 ┆ <!--email_off-->notifications@github.com<!--/email_off--> ┆ [slashmail] New issue ┆ 8 Jun  ┆  12K │
+└──────┴──────────────────────────┴───────────────────────┴────────┴──────┘
 Dry run: 3 message(s) would be moved to Archive.</pre>
 <p class="ga-dest is-local">Nothing changes yet</p>
 </div>
@@ -412,12 +439,12 @@ Dry run: 3 message(s) would be moved to Archive.</pre>
 <p class="ga-cmd">
 <span class="prompt">$</span> <code>slashmail mark --all-folders --from "billing@" --subject "invoice" --since 3m --unseen --set-flagged</code>
 </p>
-<pre class="ga-out">┌──────┬────────┬──────────────┬──────┐
-│  UID ┆ Folder ┆ Subject      ┆ Size │
-╞══════╪════════╪══════════════╪══════╡
-│ 2041 ┆ INBOX  ┆ Invoice 2041 ┆  48K │
-│ 2036 ┆ INBOX  ┆ Invoice 2036 ┆  47K │
-└──────┴────────┴──────────────┴──────┘
+<pre class="ga-out">┌──────┬────────┬──────────────────┬──────────────┬────────┬──────┐
+│  UID ┆ Folder ┆ From             ┆ Subject      ┆ Date   ┆ Size │
+╞══════╪════════╪══════════════════╪══════════════╪════════╪══════╡
+│ 2041 ┆ INBOX  ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 2041 ┆ 18 Jul ┆  48K │
+│ 2036 ┆ INBOX  ┆ <!--email_off-->billing@acme.com<!--/email_off--> ┆ Invoice 2036 ┆ 15 Jul ┆  47K │
+└──────┴────────┴──────────────────┴──────────────┴────────┴──────┘
 2 message(s)
 &gt; flag 2 message(s)? Yes
 Updated 2 message(s).</pre>
@@ -583,269 +610,7 @@ Updated 2 message(s).</pre>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
   </a>
 
-  <script src="site.js?v=0.8.1-3"></script>
-  <script>
-    const navLinks = new Map([...document.querySelectorAll('nav a[href^="#"]')].map((link) => [link.hash.slice(1), link]));
-    const sectionSpy = new IntersectionObserver((entries) => {
-      entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        navLinks.forEach((link) => link.removeAttribute('aria-current'));
-        navLinks.get(entry.target.id)?.setAttribute('aria-current', 'location');
-      });
-    }, { rootMargin: '-40% 0px -55% 0px' });
-    document.querySelectorAll('main > section').forEach((section) => sectionSpy.observe(section));
-
-    const videoButton = document.querySelector('.agent-video-play');
-    videoButton.addEventListener('click', () => {
-      const video = document.createElement('video');
-      video.controls = true;
-      video.autoplay = true;
-      video.playsInline = true;
-      video.poster = videoButton.querySelector('img').src;
-      video.setAttribute('aria-label', 'Slashmail agent demo');
-      ['webm', 'mp4'].forEach((type) => {
-        const source = document.createElement('source');
-        source.src = `media/slashmail-agent-demo-2.${type}`;
-        source.type = `video/${type}`;
-        video.append(source);
-      });
-      videoButton.replaceWith(video);
-      video.focus();
-    });
-
-    const animate = !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const cancelled = Symbol('cancelled');
-
-    function pause(ms, player, run) {
-      return new Promise((resolve, reject) => {
-        window.setTimeout(() => (run === player.run ? resolve() : reject(cancelled)), ms);
-      });
-    }
-
-    async function typeInto(element, prefixHtml, text, player, run) {
-      element.classList.remove('is-pending');
-      element.innerHTML = prefixHtml;
-      const typed = document.createTextNode('');
-      const caret = document.createElement('span');
-      caret.className = 'cursor';
-      element.append(typed, caret);
-      await pause(380, player, run);
-      const delay = Math.min(38, 2400 / text.length);
-      for (const char of text) {
-        typed.data += char;
-        await pause(delay * (0.4 + Math.random() * 1.2), player, run);
-      }
-      await pause(260, player, run);
-    }
-
-    const galleryTabs = [...document.querySelectorAll('.ga-tab')];
-    const galleryPanels = galleryTabs.map((tab) => document.getElementById(tab.getAttribute('aria-controls')));
-    const galleryCopy = document.querySelector('.ga-copy');
-    const gallery = { run: 0 };
-
-    galleryPanels.forEach((panel) => {
-      const code = panel.querySelector('.ga-cmd code');
-      code.dataset.text = code.textContent;
-      const out = panel.querySelector('.ga-out');
-      const lines = out.textContent.split('\n');
-      out.textContent = '';
-      lines.forEach((line, index) => {
-        const span = document.createElement('span');
-        span.className = 'ga-line';
-        span.textContent = line;
-        out.append(span, index < lines.length - 1 ? '\n' : '');
-      });
-    });
-
-    async function playGallery(index, moveFocus = false) {
-      const run = ++gallery.run;
-      galleryPanels.forEach((panel) => {
-        const code = panel.querySelector('.ga-cmd code');
-        code.textContent = code.dataset.text;
-        panel.querySelectorAll('.is-pending').forEach((part) => part.classList.remove('is-pending'));
-      });
-      galleryTabs.forEach((tab, tabIndex) => {
-        const selected = tabIndex === index;
-        tab.setAttribute('aria-selected', selected);
-        tab.tabIndex = selected ? 0 : -1;
-        galleryPanels[tabIndex].hidden = !selected;
-        if (selected && moveFocus) tab.focus();
-      });
-      galleryCopy.textContent = 'Copy command';
-      if (!animate) return;
-
-      const panel = galleryPanels[index];
-      const code = panel.querySelector('.ga-cmd code');
-      const parts = [...panel.querySelectorAll('.ga-line, .ga-dest')];
-      parts.forEach((part) => part.classList.add('is-pending'));
-      try {
-        await typeInto(code, '', code.dataset.text, gallery, run);
-        code.textContent = code.dataset.text;
-        await pause(300, gallery, run);
-        for (const part of parts) {
-          part.classList.remove('is-pending');
-          await pause(part.matches('.ga-dest') ? 200 : 55, gallery, run);
-        }
-      } catch (error) {
-        if (error !== cancelled) throw error;
-      }
-    }
-
-    galleryTabs.forEach((tab, index) => {
-      tab.addEventListener('click', () => playGallery(index));
-      tab.addEventListener('keydown', (event) => {
-        const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
-        if (!step) return;
-        event.preventDefault();
-        playGallery((index + step + galleryTabs.length) % galleryTabs.length, true);
-      });
-    });
-
-    const galleryStarter = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
-      galleryStarter.disconnect();
-      playGallery(galleryTabs.findIndex((tab) => tab.getAttribute('aria-selected') === 'true'));
-    }, { threshold: 0.4 });
-    galleryStarter.observe(document.querySelector('.ga-term'));
-
-    galleryCopy.addEventListener('click', async () => {
-      const command = document.querySelector('.ga-panel:not([hidden]) .ga-cmd code').dataset.text;
-      try {
-        await navigator.clipboard.writeText(command);
-        galleryCopy.textContent = 'Copied';
-      } catch {
-        galleryCopy.textContent = 'Select the command';
-      }
-      window.setTimeout(() => { galleryCopy.textContent = 'Copy command'; }, 1600);
-    });
-
-    const systemMap = document.querySelector('.system-map');
-    const mapPill = systemMap.querySelector('.map-fan .map-pill');
-    const mapFolders = [...systemMap.querySelectorAll('.map-folders li')];
-
-    function setMapActor(actor, index) {
-      systemMap.dataset.active = actor ? index : '';
-      mapPill.textContent = actor ? actor.dataset.command : 'commands';
-      mapFolders.forEach((folder, folderIndex) => {
-        folder.classList.toggle('is-hit', Boolean(actor) && folderIndex === Number(actor.dataset.folder));
-      });
-    }
-
-    systemMap.querySelectorAll('.map-actors li').forEach((actor, index) => {
-      actor.addEventListener('mouseenter', () => setMapActor(actor, index));
-      actor.addEventListener('focus', () => setMapActor(actor, index));
-    });
-    systemMap.addEventListener('mouseleave', () => setMapActor(null));
-    systemMap.addEventListener('focusout', (event) => {
-      if (!systemMap.contains(event.relatedTarget)) setMapActor(null);
-    });
-
-    const terminalShell = document.querySelector('.terminal-shell');
-    const terminalState = terminalShell.querySelector('.terminal-state');
-    const terminalTabs = [...document.querySelectorAll('.terminal-example-tab')];
-    const terminalSlides = [...document.querySelectorAll('.terminal-slide')];
-    const terminalSteps = '.terminal-command, .status-output, tr, .terminal-summary, .terminal-ready';
-    const terminal = { run: 0 };
-    let terminalIndex = 0;
-
-    terminalSlides.forEach((slide) => {
-      slide.querySelectorAll('.terminal-command').forEach((command) => {
-        command.dataset.html = command.innerHTML;
-        command.dataset.text = command.textContent.replace(/^\$\s*/, '');
-      });
-    });
-
-    function setTerminalState(state) {
-      terminalShell.dataset.state = state;
-      terminalState.textContent = state;
-    }
-
-    function countUp(cell, run) {
-      const target = Number(cell.dataset.value ??= cell.textContent);
-      const start = performance.now();
-      const step = (now) => {
-        const t = run === terminal.run ? Math.min(1, (now - start) / 650) : 1;
-        cell.textContent = Math.round(target * (1 - (1 - t) ** 3));
-        if (t < 1) window.requestAnimationFrame(step);
-      };
-      window.requestAnimationFrame(step);
-    }
-
-    async function playTerminal(index, moveFocus = false) {
-      const run = ++terminal.run;
-      terminalIndex = index;
-      terminalSlides.forEach((slide) => {
-        slide.querySelectorAll('.terminal-command').forEach((command) => { command.innerHTML = command.dataset.html; });
-        slide.querySelectorAll('.is-pending').forEach((part) => part.classList.remove('is-pending'));
-      });
-      setTerminalState('connected');
-      terminalTabs.forEach((tab, tabIndex) => {
-        const selected = tabIndex === index;
-        tab.setAttribute('aria-selected', selected);
-        tab.tabIndex = selected ? 0 : -1;
-        tab.classList.remove('is-counting');
-        terminalSlides[tabIndex].hidden = !selected;
-      });
-      if (moveFocus) terminalTabs[index].focus();
-      if (!animate) return;
-
-      const slide = terminalSlides[index];
-      const steps = [...slide.querySelectorAll(terminalSteps)];
-      steps.forEach((step) => step.classList.add('is-pending'));
-
-      try {
-        for (const step of steps) {
-          if (step.matches('.terminal-command')) {
-            setTerminalState('connected');
-            await typeInto(step, '<span class="prompt">$</span> ', step.dataset.text, terminal, run);
-            step.innerHTML = step.dataset.html;
-            setTerminalState('running');
-            await pause(380, terminal, run);
-            continue;
-          }
-          step.classList.remove('is-pending');
-          if (step.tagName === 'TR' && slide.id === 'terminal-slide-status') {
-            step.querySelectorAll('td + td').forEach((cell) => countUp(cell, run));
-          }
-          await pause(80, terminal, run);
-        }
-        setTerminalState('connected');
-        terminalTabs[index].classList.add('is-counting');
-      } catch (error) {
-        if (error !== cancelled) throw error;
-      }
-    }
-
-    terminalShell.addEventListener('animationend', (event) => {
-      if (event.animationName === 'terminal-progress') playTerminal((terminalIndex + 1) % terminalTabs.length);
-    });
-
-    new IntersectionObserver(([entry]) => {
-      terminalShell.classList.toggle('is-offscreen', !entry.isIntersecting);
-    }).observe(terminalShell);
-
-    terminalTabs.forEach((tab, index) => {
-      tab.addEventListener('click', () => playTerminal(index));
-      tab.addEventListener('keydown', (event) => {
-        let nextIndex;
-        if (event.key === 'ArrowRight') {
-          nextIndex = (index + 1) % terminalTabs.length;
-        } else if (event.key === 'ArrowLeft') {
-          nextIndex = (index - 1 + terminalTabs.length) % terminalTabs.length;
-        } else if (event.key === 'Home') {
-          nextIndex = 0;
-        } else if (event.key === 'End') {
-          nextIndex = terminalTabs.length - 1;
-        } else {
-          return;
-        }
-
-        event.preventDefault();
-        playTerminal(nextIndex, true);
-      });
-    });
-
-    playTerminal(0);
-  </script>
+  <script src="site.js?v=0.8.2-1" defer></script>
+  <script src="home.js?v=0.8.2-1" defer></script>
 </body>
 </html>
