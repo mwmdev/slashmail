@@ -443,6 +443,10 @@ struct ExportArgs {
     /// Overwrite existing .eml files
     #[arg(long)]
     force: bool,
+
+    /// Show what would be exported without writing files
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Parser)]
@@ -1476,6 +1480,29 @@ fn cmd_export(
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
+    if args.dry_run {
+        let planned = export::plan_export_paths(&messages, &criteria.folder, &out_dir)?;
+        let safe_dir = display::sanitize_terminal_field(&out_dir.display().to_string());
+        for path in &planned {
+            println!(
+                "  {}",
+                display::sanitize_terminal_field(&path.display().to_string())
+            );
+        }
+        if args.force {
+            println!(
+                "Dry run: would export {} message(s) to {safe_dir} (overwriting existing .eml files).",
+                planned.len()
+            );
+        } else {
+            println!(
+                "Dry run: would export {} message(s) to {safe_dir}.",
+                planned.len()
+            );
+        }
+        return Ok(());
+    }
+
     if !args.yes {
         let confirm = inquire::Confirm::new(&format!(
             "Export {} message(s) to {}?",
@@ -1484,7 +1511,7 @@ fn cmd_export(
         ))
         .with_default(false)
         .prompt()
-        .context("Prompt failed (pass --yes for non-interactive use)")?;
+        .context("Prompt failed (use --yes to skip confirmation or --dry-run to preview)")?;
 
         if !confirm {
             println!("Aborted.");

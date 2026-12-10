@@ -3468,6 +3468,95 @@ fn uid_targeting_dry_run_previews_matched_messages_without_mutating() {
 }
 
 #[test]
+fn export_dry_run_previews_planned_paths_without_writing_or_fetching_bodies() {
+    let base_state = || {
+        State::new("IMAP4rev1").mailbox(
+            "INBOX",
+            &[Some(1)],
+            &[message(1, "Alpha"), message(2, "Beta"), message(3, "Gamma")],
+        )
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("preview-out");
+
+    // Filter-based dry-run: lists matched rows and planned .eml files, does not create out_dir or fetch bodies.
+    let (output, state) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export",
+            "--subject",
+            "Beta",
+            "-o",
+            "preview-out",
+            "--dry-run",
+        ],
+    );
+    assert_success(&output);
+    let text = stdout(&output);
+    assert!(text.contains("Beta"), "{text}");
+    assert!(!text.contains("Alpha"), "{text}");
+    assert!(text.contains("INBOX_2.eml"), "{text}");
+    assert!(
+        text.contains("Dry run: would export 1 message(s) to preview-out."),
+        "{text}"
+    );
+    assert!(!out.exists(), "dry-run must not create output directory");
+    assert!(mutations(&state.commands).is_empty());
+    assert!(!state.commands.iter().any(|c| c.starts_with("SELECT ")));
+    assert!(!state.commands.iter().any(|c| c.contains("BODY.PEEK[]")));
+
+    // UID-targeted dry-run with --force reports overwrite mode without writing.
+    let (output, state) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export",
+            "--uid",
+            "1",
+            "--uid",
+            "3",
+            "-o",
+            "preview-out",
+            "--force",
+            "--dry-run",
+        ],
+    );
+    assert_success(&output);
+    let text = stdout(&output);
+    assert!(text.contains("INBOX_1.eml"), "{text}");
+    assert!(text.contains("INBOX_3.eml"), "{text}");
+    assert!(
+        text.contains(
+            "Dry run: would export 2 message(s) to preview-out (overwriting existing .eml files)."
+        ),
+        "{text}"
+    );
+    assert!(!out.exists(), "dry-run must not create output directory");
+    assert!(!state.commands.iter().any(|c| c.contains("BODY.PEEK[]")));
+
+    // Missing UID under export --dry-run still aborts with exit 1 before previewing.
+    let (output, state) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export",
+            "--uid",
+            "1",
+            "--uid",
+            "999",
+            "-o",
+            "preview-out",
+            "--dry-run",
+        ],
+    );
+    assert_failure(&output, "UID(s) 999 not found in 'INBOX'");
+    assert!(!out.exists());
+    assert!(!state.commands.iter().any(|c| c.contains("BODY.PEEK[]")));
+}
+
+#[test]
 fn uid_conflicts_exit_2_without_connecting() {
     for args in [
         vec!["delete", "--uid", "1", "--subject", "hi", "--yes"],

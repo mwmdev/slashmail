@@ -270,6 +270,29 @@ fn plan_paths<'a>(
     Ok(planned)
 }
 
+/// Plan export destination paths in message order without touching the server
+/// or filesystem. Validates UIDVALIDITY metadata, filename length, and
+/// platform case-folding collisions identically to [`export_messages`].
+pub fn plan_export_paths(
+    messages: &[MessageRow],
+    default_folder: &str,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    let groups = search::group_message_uids(messages, default_folder)?;
+    let planned = plan_paths(&groups, out_dir)?;
+    let mut seen = std::collections::HashSet::with_capacity(planned.len());
+    let mut paths = Vec::with_capacity(planned.len());
+    for msg in messages {
+        let folder = msg.folder.as_deref().unwrap_or(default_folder);
+        if seen.insert((folder, msg.uid)) {
+            if let Some(path) = planned.get(&(folder, msg.uid)) {
+                paths.push(path.clone());
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Export messages to .eml files. Returns (exported, skipped) counts, where
 /// skipped files already hold the same message. Existing files holding a
 /// different message are never overwritten without `force`; they are

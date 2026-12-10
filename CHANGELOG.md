@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Repeatable `--uid <UID>` option on `delete`, `move`, `mark`, and `export` to target exact messages in the selected folder; deduplicates repeated UIDs, conflicts at parse time with `--all-folders`, `--limit`, and search filter flags, and aborts before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing
+- `--dry-run` option for `export` to preview matched messages and planned `.eml` destination paths without creating directories, fetching full bodies, prompting, or writing files
 
 ## [0.9.0] - 2026-12-04
 

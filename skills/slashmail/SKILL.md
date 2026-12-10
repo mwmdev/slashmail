@@ -64,7 +64,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes` |
 | `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes` |
 | `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
-| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--yes` |
+| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes` |
 | `status` | Per-folder message stats | `--json` |
 | `quota` | Mailbox capacity usage | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
@@ -73,7 +73,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 
 - **Always `--dry-run` first** for delete, move, and bulk mark operations. Show the user what will be affected before executing.
 - **Never pass `--yes` to delete, move, or mark** without showing the matching dry-run results to the user first and getting confirmation.
-- **Preview exports with equivalent `search` filters** (or exact `--uid` targets) before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
+- **Preview exports with `export --dry-run`** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
 - **Prefer exact `--uid` with explicit `--folder` after `search --json` or `read --uid`.** When deleting, moving, marking, or exporting specific messages already identified by `search --json` or `read --uid`, pass repeatable `--uid UID` and explicit `--folder FOLDER` instead of reconstructing search filters. `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, deduplicates repeated UIDs, and aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing in that folder. `--all-accounts` remains unsupported on `delete`, `move`, `mark`, and `export`.
 - **Use `--limit`** when the user asks for "recent" or "latest" messages to avoid fetching everything.
 - **Draft and reply save immediately but never send.** Do not describe a saved draft as sent.
