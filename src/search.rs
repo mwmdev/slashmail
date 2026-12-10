@@ -20,7 +20,7 @@ const LITERAL_MINUS_MAX: usize = 4096;
 pub struct SearchCriteria {
     pub folder: String,
     pub all_folders: bool,
-    pub uid: Option<u32>,
+    pub uids: Vec<u32>,
     pub subject: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
@@ -233,11 +233,19 @@ fn parse_date(s: &str) -> Result<String> {
 }
 
 pub fn build_query(criteria: &SearchCriteria) -> Result<String> {
-    let mut parts = Vec::new();
-
-    if let Some(uid) = criteria.uid {
-        parts.push(format!("UID {uid}"));
+    let mut queries = build_queries(criteria)?;
+    if queries.len() > 1 {
+        bail!("UID set exceeds single IMAP query length limit; use chunked search");
     }
+    Ok(queries.pop().unwrap())
+}
+
+/// Build one or more IMAP SEARCH queries for `criteria`. Multiple queries are
+/// produced only when `criteria.uids` exceeds `MAX_UID_SET_LENGTH` and must be
+/// split into chunks by [`build_uid_set`].
+pub fn build_queries(criteria: &SearchCriteria) -> Result<Vec<String>> {
+    let mut filter_parts = Vec::new();
+
     let text_terms = [
         ("SUBJECT", "subject", &criteria.subject),
         ("FROM", "from", &criteria.from),
@@ -254,49 +262,63 @@ pub fn build_query(criteria: &SearchCriteria) -> Result<String> {
             if sanitize(value).trim().is_empty() {
                 bail!("--{flag} must not be empty");
             }
-            parts.push(format!("{key} {}", quote_search_term(value)));
+            filter_parts.push(format!("{key} {}", quote_search_term(value)));
         }
     }
     if criteria.seen {
-        parts.push("SEEN".to_string());
+        filter_parts.push("SEEN".to_string());
     }
     if criteria.unseen {
-        parts.push("UNSEEN".to_string());
+        filter_parts.push("UNSEEN".to_string());
     }
     if let Some(ref since) = criteria.since {
         let date = parse_date(since)?;
-        parts.push(format!("SINCE {date}"));
+        filter_parts.push(format!("SINCE {date}"));
     }
     if let Some(ref before) = criteria.before {
         let date = parse_date(before)?;
-        parts.push(format!("BEFORE {date}"));
+        filter_parts.push(format!("BEFORE {date}"));
     }
     if let Some(ref larger) = criteria.larger {
         let bytes = parse_size(larger)?;
-        parts.push(format!("LARGER {bytes}"));
+        filter_parts.push(format!("LARGER {bytes}"));
     }
     if let Some(ref smaller) = criteria.smaller {
         let bytes = parse_size(smaller)?;
-        parts.push(format!("SMALLER {bytes}"));
+        filter_parts.push(format!("SMALLER {bytes}"));
     }
     if criteria.flagged {
-        parts.push("FLAGGED".to_string());
+        filter_parts.push("FLAGGED".to_string());
     }
     if criteria.unflagged {
-        parts.push("UNFLAGGED".to_string());
+        filter_parts.push("UNFLAGGED".to_string());
     }
     if criteria.answered {
-        parts.push("ANSWERED".to_string());
+        filter_parts.push("ANSWERED".to_string());
     }
     if criteria.draft {
-        parts.push("DRAFT".to_string());
+        filter_parts.push("DRAFT".to_string());
     }
 
-    if parts.is_empty() {
-        Ok("ALL".to_string())
-    } else {
-        Ok(parts.join(" "))
+    if criteria.uids.is_empty() {
+        let query = if filter_parts.is_empty() {
+            "ALL".to_string()
+        } else {
+            filter_parts.join(" ")
+        };
+        return Ok(vec![query]);
     }
+
+    let queries = build_uid_set(&criteria.uids)
+        .into_iter()
+        .map(|chunk| {
+            let mut parts = Vec::with_capacity(1 + filter_parts.len());
+            parts.push(format!("UID {chunk}"));
+            parts.extend(filter_parts.iter().cloned());
+            parts.join(" ")
+        })
+        .collect();
+    Ok(queries)
 }
 
 fn parse_size(s: &str) -> Result<u64> {
@@ -464,7 +486,7 @@ pub fn build_uid_set(uids: &[u32]) -> Vec<String> {
 fn fetch_messages(
     session: &mut ImapSession,
     folder: &str,
-    query: &str,
+    queries: &[String],
     merged: bool,
     server_sort: bool,
     limit: Option<usize>,
@@ -481,41 +503,60 @@ fn fetch_messages(
         uid_validity: opened.uid_validity,
     };
 
-    let sorted = if server_sort {
-        try_uid_sort(session, query)?
-    } else {
-        None
-    };
-    let mut messages = match sorted {
-        // Server SORT order is kept; backfill if vanished messages drop rows below limit.
-        Some(uids) => {
-            let mut seen = HashSet::with_capacity(uids.len());
-            let unique_uids: Vec<u32> = uids.into_iter().filter(|uid| seen.insert(*uid)).collect();
-            match limit {
-                Some(0) => Vec::new(),
-                Some(n) => {
-                    let mut collected = Vec::with_capacity(n.min(unique_uids.len()));
-                    let mut offset = 0;
-                    while collected.len() < n && offset < unique_uids.len() {
-                        let needed = n - collected.len();
-                        let end = (offset + needed).min(unique_uids.len());
-                        let batch = &unique_uids[offset..end];
-                        let mut by_uid = rows.fetch(session, batch)?;
-                        collected.extend(batch.iter().filter_map(|uid| by_uid.remove(uid)));
-                        offset = end;
+    let mut messages = if queries.len() == 1 {
+        let query = &queries[0];
+        let sorted = if server_sort {
+            try_uid_sort(session, query)?
+        } else {
+            None
+        };
+        match sorted {
+            // Server SORT order is kept; backfill if vanished messages drop rows below limit.
+            Some(uids) => {
+                let mut seen = HashSet::with_capacity(uids.len());
+                let unique_uids: Vec<u32> =
+                    uids.into_iter().filter(|uid| seen.insert(*uid)).collect();
+                match limit {
+                    Some(0) => Vec::new(),
+                    Some(n) => {
+                        let mut collected = Vec::with_capacity(n.min(unique_uids.len()));
+                        let mut offset = 0;
+                        while collected.len() < n && offset < unique_uids.len() {
+                            let needed = n - collected.len();
+                            let end = (offset + needed).min(unique_uids.len());
+                            let batch = &unique_uids[offset..end];
+                            let mut by_uid = rows.fetch(session, batch)?;
+                            collected.extend(batch.iter().filter_map(|uid| by_uid.remove(uid)));
+                            offset = end;
+                        }
+                        collected
                     }
-                    collected
-                }
-                None => {
-                    let mut by_uid = rows.fetch(session, &unique_uids)?;
-                    unique_uids
-                        .iter()
-                        .filter_map(|uid| by_uid.remove(uid))
-                        .collect()
+                    None => {
+                        let mut by_uid = rows.fetch(session, &unique_uids)?;
+                        unique_uids
+                            .iter()
+                            .filter_map(|uid| by_uid.remove(uid))
+                            .collect()
+                    }
                 }
             }
+            None => newest_by_date(session, query, limit, &rows)?,
         }
-        None => newest_by_date(session, query, limit, &rows)?,
+    } else if limit == Some(0) {
+        Vec::new()
+    } else {
+        let mut matched = HashSet::new();
+        for query in queries {
+            matched.extend(session.uid_search(query).context("IMAP SEARCH failed")?);
+        }
+        let uids: Vec<u32> = matched.into_iter().collect();
+        let mut messages: Vec<MessageRow> = rows.fetch(session, &uids)?.into_values().collect();
+        messages
+            .sort_unstable_by_key(|message| std::cmp::Reverse((message.sort_time(), message.uid)));
+        if let Some(n) = limit {
+            messages.truncate(n);
+        }
+        messages
     };
 
     // Gmail lists a message in every label folder; multi-folder results
@@ -904,8 +945,10 @@ pub fn search_excluding(
     criteria: &mut SearchCriteria,
     exclude: Option<&str>,
 ) -> Result<Vec<MessageRow>> {
-    let query = build_query(criteria)?;
-    ensure_query_supported(session, &query)?;
+    let queries = build_queries(criteria)?;
+    for query in &queries {
+        ensure_query_supported(session, query)?;
+    }
 
     if criteria.all_folders {
         // INBOX first: of a Gmail message's label copies the first one found
@@ -922,7 +965,7 @@ pub fn search_excluding(
             if exclude.is_some_and(|excluded| same_mailbox(folder, excluded)) {
                 continue;
             }
-            match fetch_messages(session, folder, &query, true, false, criteria.limit) {
+            match fetch_messages(session, folder, &queries, true, false, criteria.limit) {
                 Ok(msgs) => all_messages.extend(msgs),
                 Err(e) => {
                     eprintln!(
@@ -950,12 +993,41 @@ pub fn search_excluding(
         fetch_messages(
             session,
             &criteria.folder,
-            &query,
+            &queries,
             false,
             !criteria.client_order,
             criteria.limit,
         )
     }
+}
+
+/// Verify that every explicitly requested UID was returned by the search.
+/// Deduplicates `requested`, lists any missing UIDs in ascending order, and
+/// sanitizes `folder` for terminal display.
+pub fn ensure_all_uids_present(requested: &[u32], rows: &[MessageRow], folder: &str) -> Result<()> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let found: HashSet<u32> = rows.iter().map(|row| row.uid).collect();
+    let mut missing: Vec<u32> = requested
+        .iter()
+        .copied()
+        .filter(|uid| !found.contains(uid))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        let list = missing
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "UID(s) {list} not found in '{}'",
+            sanitize_folder_name(folder)
+        );
+    }
+    Ok(())
 }
 
 /// Gmail lists a message once per label folder. Keep the first row per
@@ -1439,10 +1511,57 @@ mod tests {
     #[test]
     fn build_query_uid_narrows_other_filters() {
         let mut c = default_test_criteria();
-        c.uid = Some(42);
+        c.uids = vec![42];
         assert_eq!(build_query(&c).unwrap(), "UID 42");
         c.subject = Some("report".into());
         assert_eq!(build_query(&c).unwrap(), "UID 42 SUBJECT \"report\"");
+    }
+
+    #[test]
+    fn build_queries_deduplicates_sorts_and_compresses_uids() {
+        let mut c = default_test_criteria();
+        c.uids = vec![10, 4, 2, 10, 3, 2];
+        assert_eq!(build_query(&c).unwrap(), "UID 2:4,10");
+        assert_eq!(build_queries(&c).unwrap(), vec!["UID 2:4,10"]);
+    }
+
+    #[test]
+    fn build_queries_chunks_large_uid_sets_within_limit() {
+        let mut c = default_test_criteria();
+        c.uids = (1..=2000).map(|i| i * 3).collect();
+        let queries = build_queries(&c).unwrap();
+        assert!(queries.len() > 1);
+        for query in &queries {
+            let set = query.strip_prefix("UID ").unwrap();
+            assert!(set.len() <= MAX_UID_SET_LENGTH);
+        }
+        assert!(build_query(&c).is_err());
+    }
+
+    #[test]
+    fn ensure_all_uids_present_reports_sorted_deduplicated_missing_uids() {
+        let rows = [
+            searched_row(Some("INBOX"), 2, Some(10)),
+            searched_row(Some("INBOX"), 5, Some(10)),
+        ];
+
+        assert!(ensure_all_uids_present(&[], &rows, "INBOX").is_ok());
+        assert!(ensure_all_uids_present(&[5, 2, 2], &rows, "INBOX").is_ok());
+
+        let err = ensure_all_uids_present(&[99, 2, 42, 99], &rows, "INBOX")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "UID(s) 42, 99 not found in 'INBOX'");
+
+        let err = ensure_all_uids_present(&[7], &[], "Caf&AOk-")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "UID(s) 7 not found in 'Café'");
+
+        let err = ensure_all_uids_present(&[7], &[], "Bad\x1b[31mName")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "UID(s) 7 not found in 'BadName'");
     }
 
     #[test]
@@ -1558,7 +1677,7 @@ mod tests {
         SearchCriteria {
             folder: "INBOX".into(),
             all_folders: false,
-            uid: None,
+            uids: Vec::new(),
             subject: None,
             from: None,
             to: None,

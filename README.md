@@ -239,19 +239,37 @@ inside the output directory. Only parts declared as attachments are exposed;
 inline/CID parts and attachments nested inside another attached message are
 not extracted.
 
-### Reading one message by UID
+### Targeting messages by UID
 
-`read --uid <UID>` displays exactly that message from the selected folder
-instead of the newest filter match (and cannot be combined with `--limit`). The
-folder is `--folder`, or else the account's configured `default_folder` (INBOX
-if unset); UIDs are only unique within one folder, so pass `--folder`
-explicitly when reusing a UID from `search`. It fails when no message with that
-UID exists and cannot be combined with `--all-folders` or `--all-accounts`. Like
-every read, it does not mark the message as seen.
+`read --uid <UID>` displays one exact message from the selected folder instead
+of the newest filter match (and cannot be combined with `--limit`). The folder
+is `--folder`, or else the account's configured `default_folder` (INBOX if
+unset); UIDs are only unique within one folder, so pass `--folder` explicitly
+when reusing a UID from `search`. It fails when no message with that UID exists
+and cannot be combined with `--all-folders` or `--all-accounts`. Like every
+read, it does not mark the message as seen.
+
+`delete`, `move`, `mark`, and `export` accept repeatable `--uid <UID>`
+(positive integer, e.g. `--uid 101 --uid 102`) to act on exact messages in the
+selected folder (`--folder`, defaulting to configured `default_folder` or
+`INBOX`). Duplicate `--uid` values are deduplicated. `--uid` conflicts at parse
+time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags
+(`--subject`, `--from`, `--to`, `--cc`, `--body`, `--text`, `--seen`,
+`--unseen`, `--since`, `--before`, `--larger`, `--smaller`, `--flagged`,
+`--unflagged`, `--answered`, `--draft`), and `--all-accounts` remains
+unsupported on these commands. If any requested UID is not found in the
+selected folder, the command aborts (exit `1`) before prompting, mutating, or
+writing files (including under `--dry-run`).
 
 ```bash
 slashmail read --account work --folder INBOX --uid 1842
 slashmail read --account work --folder INBOX --uid 1842 --json
+
+# Act on exact UIDs returned by `search --json` or `read --uid`
+slashmail move --account work --folder INBOX --uid 101 --uid 102 --dest Archive --dry-run
+slashmail mark --account work --folder INBOX --uid 101 --uid 102 --read --yes
+slashmail export --account work --folder INBOX --uid 101 --uid 102 -o ./backup --yes
+slashmail delete --account work --folder INBOX --uid 101 --uid 102 --dry-run
 ```
 
 `read --json` prints an array with one object per message: optional `account`
@@ -324,6 +342,8 @@ Servers list non-ASCII folder names in IMAP's modified UTF-7 (`[Gmail]/Messages 
 
 ### Action options
 
+Commands that act on messages (`delete`, `move`, `mark`, `export`) accept repeatable `--uid <UID>` to target exact messages in the selected folder instead of searching (see [Targeting messages by UID](#targeting-messages-by-uid)).
+
 Commands that modify messages (`delete`, `move`, `mark`) support:
 
 ```
@@ -395,6 +415,10 @@ slashmail delete -u user@example.com --subject "unsubscribe" --yes
 
 # Preview what would be deleted
 slashmail delete -u user@example.com --from "old-list" --dry-run
+
+# Delete or move exact UIDs in a folder (e.g. from `search --json`)
+slashmail delete -u user@example.com --folder INBOX --uid 101 --uid 102 --dry-run
+slashmail move -u user@example.com --folder INBOX --uid 101 --uid 102 --dest Archive
 
 # Move messages to a folder
 slashmail move -u user@example.com --from "receipts" --dest Archive

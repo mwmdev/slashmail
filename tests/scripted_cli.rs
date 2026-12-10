@@ -3252,3 +3252,249 @@ fn utf8_accept_without_enable_capability_falls_back_to_charset_utf8() {
         state.commands
     );
 }
+
+#[test]
+fn uid_targeting_acts_only_on_requested_uids_for_delete_move_mark_and_export() {
+    let base_state = || {
+        State::new("IMAP4rev1 MOVE")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[
+                    message(1, "First"),
+                    message(2, "Second"),
+                    message(3, "Third"),
+                ],
+            )
+            .mailbox("Archive", &[Some(20)], &[message(5, "Archived")])
+            .special("Trash", "\\Trash")
+    };
+
+    // Single-UID delete.
+    let (output, state) = run(base_state(), &["delete", "--uid", "2", "--yes"]);
+    assert_success(&output);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 2 "Trash""#]);
+    assert_eq!(state.uids("INBOX"), [1, 3]);
+
+    // Multi-UID delete.
+    let (output, state) = run(
+        base_state(),
+        &["delete", "--uid", "3", "--uid", "1", "--yes"],
+    );
+    assert_success(&output);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1,3 "Trash""#]);
+    assert_eq!(state.uids("INBOX"), [2]);
+
+    // Multi-UID move with duplicate UID deduplicated.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move", "--uid", "2", "--uid", "2", "--uid", "3", "--dest", "Archive", "--yes",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 2:3 "Archive""#]);
+    assert_eq!(state.uids("INBOX"), [1]);
+    assert!(stdout(&output).contains("Moved 2 message(s) to Archive."));
+
+    // Single-UID mark and multi-UID mark.
+    let (output, state) = run(base_state(), &["mark", "--uid", "2", "--read", "--yes"]);
+    assert_success(&output);
+    assert_eq!(
+        mutations(&state.commands),
+        [r#"UID STORE 2 +FLAGS (\Seen)"#]
+    );
+    assert_eq!(state.flags("INBOX", 1), (false, false));
+    assert_eq!(state.flags("INBOX", 2), (true, false));
+    assert_eq!(state.flags("INBOX", 3), (false, false));
+
+    let (output, state) = run(
+        base_state(),
+        &["mark", "--uid", "1", "--uid", "3", "--set-flagged", "--yes"],
+    );
+    assert_success(&output);
+    assert_eq!(
+        mutations(&state.commands),
+        [r#"UID STORE 1,3 +FLAGS (\Flagged)"#]
+    );
+    assert_eq!(state.flags("INBOX", 1), (false, true));
+    assert_eq!(state.flags("INBOX", 2), (false, false));
+    assert_eq!(state.flags("INBOX", 3), (false, true));
+
+    // Multi-UID export writes only requested UIDs and leaves \Seen unset.
+    let dir = tempfile::tempdir().unwrap();
+    let (output, state) = run_in(
+        base_state(),
+        dir.path(),
+        &["export", "--uid", "1", "--uid", "3", "-o", "out", "--yes"],
+    );
+    assert_success(&output);
+    assert!(mutations(&state.commands).is_empty());
+    assert!(dir.path().join("out/INBOX_1.eml").is_file());
+    assert!(!dir.path().join("out/INBOX_2.eml").exists());
+    assert!(dir.path().join("out/INBOX_3.eml").is_file());
+    assert_eq!(state.flags("INBOX", 1), (false, false));
+    assert_eq!(state.flags("INBOX", 3), (false, false));
+
+    // Explicit --folder targets a non-INBOX folder.
+    let (output, state) = run(
+        base_state(),
+        &["mark", "-f", "Archive", "--uid", "5", "--read", "--yes"],
+    );
+    assert_success(&output);
+    assert_eq!(state.flags("Archive", 5), (true, false));
+    assert_eq!(state.flags("INBOX", 1), (false, false));
+}
+
+#[test]
+fn uid_targeting_aborts_strictly_when_any_uid_is_missing() {
+    let base_state = || {
+        State::new("IMAP4rev1 MOVE")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[message(1, "First"), message(2, "Second")],
+            )
+            .mailbox("Archive", &[Some(20)], &[])
+            .special("Trash", "\\Trash")
+    };
+
+    for args in [
+        vec!["delete", "--uid", "2", "--uid", "999", "--yes"],
+        vec!["delete", "--uid", "2", "--uid", "999", "--dry-run"],
+        vec![
+            "move", "--uid", "2", "--uid", "999", "--dest", "Archive", "--yes",
+        ],
+        vec![
+            "move",
+            "--uid",
+            "2",
+            "--uid",
+            "999",
+            "--dest",
+            "Archive",
+            "--dry-run",
+        ],
+        vec!["mark", "--uid", "2", "--uid", "999", "--read", "--yes"],
+        vec!["mark", "--uid", "2", "--uid", "999", "--read", "--dry-run"],
+        vec!["export", "--uid", "2", "--uid", "999", "-o", "out", "--yes"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (output, state) = run_in(base_state(), dir.path(), &args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}: stderr={}",
+            stderr(&output)
+        );
+        let err = stderr(&output);
+        assert!(
+            err.contains("UID(s) 999 not found in 'INBOX'"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            mutations(&state.commands).is_empty(),
+            "{args:?} mutated server: {:?}",
+            state.commands
+        );
+        assert!(
+            !state.commands.iter().any(|c| c.starts_with("UID COPY ")
+                || c.starts_with("UID MOVE ")
+                || c.starts_with("UID STORE ")),
+            "{args:?}: {:?}",
+            state.commands
+        );
+        assert!(
+            !dir.path().join("out").exists(),
+            "{args:?} created export output"
+        );
+        assert!(
+            !stdout(&output).contains("Dry run:"),
+            "{args:?} printed dry-run summary: {}",
+            stdout(&output)
+        );
+        assert_eq!(state.uids("INBOX"), [1, 2]);
+        assert_eq!(state.flags("INBOX", 2), (false, false));
+    }
+}
+
+#[test]
+fn uid_targeting_dry_run_previews_matched_messages_without_mutating() {
+    let base_state = || {
+        State::new("IMAP4rev1 MOVE")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[message(1, "Alpha"), message(2, "Beta"), message(3, "Gamma")],
+            )
+            .mailbox("Archive", &[Some(20)], &[])
+            .special("Trash", "\\Trash")
+    };
+
+    let (output, state) = run(base_state(), &["delete", "--uid", "2", "--dry-run"]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("Beta"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("Dry run: 1 message(s) would be moved to Trash."));
+    assert!(mutations(&state.commands).is_empty());
+    assert!(!state.commands.iter().any(|c| c.starts_with("SELECT ")));
+
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--uid",
+            "1",
+            "--uid",
+            "3",
+            "--dest",
+            "Archive",
+            "--dry-run",
+        ],
+    );
+    assert_success(&output);
+    assert!(stdout(&output).contains("Alpha"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("Gamma"), "{}", stdout(&output));
+    assert!(!stdout(&output).contains("Beta"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("Dry run: 2 message(s) would be moved to Archive."));
+    assert!(mutations(&state.commands).is_empty());
+    assert!(!state.commands.iter().any(|c| c.starts_with("SELECT ")));
+
+    let (output, state) = run(base_state(), &["mark", "--uid", "2", "--read", "--dry-run"]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("Beta"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("Dry run: would mark read 1 message(s)."));
+    assert!(mutations(&state.commands).is_empty());
+    assert!(!state.commands.iter().any(|c| c.starts_with("SELECT ")));
+}
+
+#[test]
+fn uid_conflicts_exit_2_without_connecting() {
+    for args in [
+        vec!["delete", "--uid", "1", "--subject", "hi", "--yes"],
+        vec![
+            "move",
+            "--uid",
+            "1",
+            "--dest",
+            "Archive",
+            "--all-folders",
+            "--yes",
+        ],
+        vec!["mark", "--uid", "1", "--read", "--limit", "1", "--yes"],
+        vec!["export", "--uid", "1", "--unseen", "--yes"],
+    ] {
+        let server = Server::start(State::new("IMAP4rev1 MOVE"));
+        let dir = tempfile::tempdir().unwrap();
+        let output = slashmail(server.port, dir.path(), &args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: stderr={}",
+            stderr(&output)
+        );
+        assert!(
+            server.finish().commands.is_empty(),
+            "{args:?} connected to server"
+        );
+    }
+}

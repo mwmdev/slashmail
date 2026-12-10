@@ -147,7 +147,7 @@ fn default_criteria(folder: &str) -> SearchCriteria {
     SearchCriteria {
         folder: folder.to_string(),
         all_folders: false,
-        uid: None,
+        uids: Vec::new(),
         subject: None,
         from: None,
         to: None,

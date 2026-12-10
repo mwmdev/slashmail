@@ -333,10 +333,40 @@ struct ReadArgs {
     json: bool,
 }
 
+/// Argument IDs that conflict with `--uid` on `delete`, `move`, `mark`, and `export`.
+const UID_CONFLICTS: [&str; 18] = [
+    "all_folders",
+    "limit",
+    "subject",
+    "from",
+    "to",
+    "cc",
+    "body",
+    "text",
+    "seen",
+    "unseen",
+    "since",
+    "before",
+    "larger",
+    "smaller",
+    "flagged",
+    "unflagged",
+    "answered",
+    "draft",
+];
+
 #[derive(Parser)]
 struct DeleteArgs {
     #[command(flatten)]
     filter: FilterArgs,
+
+    /// Target message UID in the selected folder (repeat once per UID)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = UID_CONFLICTS
+    )]
+    uid: Vec<u32>,
 
     /// Destination trash folder [default: configured trash_folder, or Trash]
     #[arg(long)]
@@ -360,6 +390,14 @@ struct MoveArgs {
     #[command(flatten)]
     filter: FilterArgs,
 
+    /// Target message UID in the selected folder (repeat once per UID)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = UID_CONFLICTS
+    )]
+    uid: Vec<u32>,
+
     /// Destination folder
     #[arg(long)]
     dest: String,
@@ -381,6 +419,14 @@ struct MoveArgs {
 struct ExportArgs {
     #[command(flatten)]
     filter: FilterArgs,
+
+    /// Target message UID in the selected folder (repeat once per UID)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = UID_CONFLICTS
+    )]
+    uid: Vec<u32>,
 
     /// Limit number of results
     #[arg(short = 'n', long)]
@@ -409,6 +455,14 @@ struct ExportArgs {
 struct MarkArgs {
     #[command(flatten)]
     filter: FilterArgs,
+
+    /// Target message UID in the selected folder (repeat once per UID)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = UID_CONFLICTS
+    )]
+    uid: Vec<u32>,
 
     /// Mark as read (\Seen)
     #[arg(long, conflicts_with = "unread")]
@@ -471,7 +525,7 @@ impl FilterArgs {
                 .clone()
                 .unwrap_or_else(|| default_folder.to_string()),
             all_folders: self.all_folders,
-            uid: None,
+            uids: Vec::new(),
             subject: self.subject.clone(),
             from: self.from.clone(),
             to: self.to.clone(),
@@ -1399,9 +1453,11 @@ fn cmd_export(
     account_name: Option<&str>,
 ) -> Result<()> {
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
+    criteria.uids = args.uid.clone();
     let sp = display::spinner("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
     sp.finish();
+    search::ensure_all_uids_present(&criteria.uids, &messages, &criteria.folder)?;
     if let Some(account) = account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
@@ -1508,9 +1564,11 @@ fn cmd_mark(
     validate_mark_flags(args.read, args.unread, args.set_flagged, args.clear_flagged)?;
 
     let mut criteria = args.filter.to_criteria(args.limit, default_folder);
+    criteria.uids = args.uid.clone();
     let sp = display::spinner("Searching...");
     let mut messages = search::search(session, &mut criteria)?;
     sp.finish();
+    search::ensure_all_uids_present(&criteria.uids, &messages, &criteria.folder)?;
     if let Some(account) = account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
@@ -1899,7 +1957,9 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
     for account in accounts {
         let (mut account_messages, fetched, folder) = with_account_session(account, |session| {
             let mut criteria = args.filter.to_criteria(limit, &account.default_folder);
-            criteria.uid = args.uid;
+            if let Some(uid) = args.uid {
+                criteria.uids = vec![uid];
+            }
             criteria.client_order = accounts.len() > 1;
 
             let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
@@ -2114,6 +2174,7 @@ fn run() -> Result<()> {
             let account = &accounts[0];
             with_account_session(account, |session| {
                 let mut criteria = args.filter.to_criteria(args.limit, &account.default_folder);
+                criteria.uids = args.uid.clone();
                 let trash = args
                     .trash_folder
                     .as_deref()
@@ -2132,6 +2193,7 @@ fn run() -> Result<()> {
             let account = &accounts[0];
             with_account_session(account, |session| {
                 let mut criteria = args.filter.to_criteria(args.limit, &account.default_folder);
+                criteria.uids = args.uid.clone();
                 delete::search_and_move_with_account(
                     session,
                     &mut criteria,
@@ -3126,6 +3188,79 @@ mod tests {
         let mut no_env = work;
         no_env.pass_env = None;
         assert!(missing_password_prompt_context(&no_env).contains("pass_env"));
+    }
+
+    #[test]
+    fn bulk_commands_accept_repeatable_uid_with_folder_and_reject_zero_or_conflicts() {
+        let bases: [&[&str]; 4] = [
+            &["slashmail", "delete"],
+            &["slashmail", "move", "--dest", "Archive"],
+            &["slashmail", "mark", "--read"],
+            &["slashmail", "export"],
+        ];
+
+        // Repeatable --uid with --folder parses cleanly on all four commands.
+        for base in bases {
+            let mut argv: Vec<&str> = base.to_vec();
+            argv.extend(["--uid", "101", "--uid", "102", "-f", "Archive"]);
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            match cli.command {
+                Commands::Delete(args) => {
+                    assert_eq!(args.uid, [101, 102]);
+                    assert_eq!(args.filter.folder.as_deref(), Some("Archive"));
+                }
+                Commands::Move(args) => {
+                    assert_eq!(args.uid, [101, 102]);
+                    assert_eq!(args.filter.folder.as_deref(), Some("Archive"));
+                }
+                Commands::Mark(args) => {
+                    assert_eq!(args.uid, [101, 102]);
+                    assert_eq!(args.filter.folder.as_deref(), Some("Archive"));
+                }
+                Commands::Export(args) => {
+                    assert_eq!(args.uid, [101, 102]);
+                    assert_eq!(args.filter.folder.as_deref(), Some("Archive"));
+                }
+                _ => unreachable!(),
+            }
+
+            // --uid 0 is rejected at parse time.
+            let mut zero: Vec<&str> = base.to_vec();
+            zero.extend(["--uid", "0"]);
+            assert!(Cli::try_parse_from(&zero).is_err(), "{zero:?}");
+
+            // --uid conflicts at parse time with --all-folders, --limit/-n, and every FilterArgs flag.
+            let conflicting: [&[&str]; 19] = [
+                &["--all-folders"],
+                &["--limit", "1"],
+                &["-n", "1"],
+                &["--subject", "hi"],
+                &["--from", "a@b.com"],
+                &["--to", "a@b.com"],
+                &["--cc", "a@b.com"],
+                &["--body", "hi"],
+                &["--text", "hi"],
+                &["--seen"],
+                &["--unseen"],
+                &["--since", "7d"],
+                &["--before", "2026-01-01"],
+                &["--larger", "1K"],
+                &["--smaller", "1M"],
+                &["--flagged"],
+                &["--unflagged"],
+                &["--answered"],
+                &["--draft"],
+            ];
+            for extra in conflicting {
+                let mut bad: Vec<&str> = base.to_vec();
+                bad.extend(["--uid", "1"]);
+                bad.extend_from_slice(extra);
+                assert!(
+                    Cli::try_parse_from(&bad).is_err(),
+                    "expected conflict for {bad:?}"
+                );
+            }
+        }
     }
 
     #[test]

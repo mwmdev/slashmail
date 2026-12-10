@@ -61,10 +61,10 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `search` | Retrieve messages (sorted newest-first) | `-n/--limit`, `--json` |
 | `read` | Display message content without marking it seen | `-n/--limit` (default `1`), `--uid UID` (exact message in `--folder`; conflicts with `--all-folders`/`--limit`/`--all-accounts`), `--json` |
 | `count` | Fast count without fetching content | `--json` |
-| `delete` | Move to Trash | `-n/--limit`, `--trash-folder NAME`, `--dry-run`, `--yes` |
-| `move` | Move to folder | `-n/--limit`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes` |
-| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
-| `export` | Save as `.eml` files | `-n/--limit`, `-o DIR`, `--force`, `--yes` |
+| `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes` |
+| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes` |
+| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
+| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--yes` |
 | `status` | Per-folder message stats | `--json` |
 | `quota` | Mailbox capacity usage | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
@@ -73,7 +73,8 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 
 - **Always `--dry-run` first** for delete, move, and bulk mark operations. Show the user what will be affected before executing.
 - **Never pass `--yes` to delete, move, or mark** without showing the matching dry-run results to the user first and getting confirmation.
-- **Preview exports with equivalent `search` filters** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
+- **Preview exports with equivalent `search` filters** (or exact `--uid` targets) before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
+- **Prefer exact `--uid` with explicit `--folder` after `search --json` or `read --uid`.** When deleting, moving, marking, or exporting specific messages already identified by `search --json` or `read --uid`, pass repeatable `--uid UID` and explicit `--folder FOLDER` instead of reconstructing search filters. `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, deduplicates repeated UIDs, and aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing in that folder. `--all-accounts` remains unsupported on `delete`, `move`, `mark`, and `export`.
 - **Use `--limit`** when the user asks for "recent" or "latest" messages to avoid fetching everything.
 - **Draft and reply save immediately but never send.** Do not describe a saved draft as sent.
 - **Attach only exact user-authorized paths.** Pass each literal local file path in its own `--attach` occurrence. Never expand globs, search directories, auto-discover files, or substitute a similarly named file.
@@ -134,9 +135,9 @@ Draft saved: Account=work | Folder=Drafts | UID=1843 | To=alice@example.com | Cc
 
 With `--json`, `draft` and `reply` print one object with `account` (the account name, or username for direct/legacy), `folder`, `uid`, `message_id`, `to`, `cc`, `bcc`, and `subject`. Prefer it when recording the draft UID.
 
-## Reading by UID and JSON Schemas
+## Targeting by UID and JSON Schemas
 
-- Once `search` has identified a message, use `read --folder FOLDER --uid UID` rather than re-filtering by sender, subject, or date. It fails if the UID no longer exists in that folder, and it rejects `--all-folders`, `--limit`, and `--all-accounts`.
+- Once `search --json` has identified a message, use `read --folder FOLDER --uid UID` (single UID) to inspect it, and repeatable `--uid UID` with explicit `--folder FOLDER` on `delete`, `move`, `mark`, or `export` to act on exact messages rather than re-filtering by sender, subject, or date. On `delete`, `move`, `mark`, and `export`, duplicate `--uid` values are deduplicated, `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, `--all-accounts` remains unsupported, and any missing UID in the selected folder aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`). `read --uid` remains single-UID and rejects `--all-folders`, `--limit`, and `--all-accounts`.
 - `read --json` returns an array of objects with optional `account` (present when a named account is used), non-null `folder`, `uid`, `message_id` (or `null`), `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/`subject`, `timestamp`, `seen`/`answered`/`flagged`, decoded `body`, and `attachments` (`part`, `filename`, `content_type`, `size` in bytes or `null`). Pass a `part` to `attachments --save --part`.
 - `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups by `message_id`, `in_reply_to`, and `references` (angle-bracketed IDs), and use `answered` to skip mail already replied to.
 - `count --json` returns `{"folder": "...", "count": N}` (direct/legacy single-folder), `{"folders": [{"folder": "...", "count": N}, ...], "total": N}` (direct/legacy `--all-folders`), `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}` (named account single-folder), or `{"accounts": [{"account": "...", "folders": [...], "total": N}], "total": N}` (named account `--all-folders`).
@@ -187,3 +188,4 @@ slashmail attachments --account work --folder INBOX --save \
 **Draft a reply**: `printf '%s\n' 'Reply body' | slashmail reply --plain --folder INBOX 1842`
 **List received attachments**: `slashmail attachments --folder INBOX 1842`
 **Clean up old newsletters**: `slashmail delete --from "newsletter@" --before 3m --dry-run` then confirm with user before running without `--dry-run`
+**Act on exact UIDs**: `slashmail move --folder INBOX --uid 101 --uid 102 --dest Archive --dry-run` then confirm with user before running without `--dry-run`

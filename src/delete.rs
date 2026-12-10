@@ -34,6 +34,7 @@ pub fn search_and_move_with_account(
     let sp = spinner("Searching...");
     let mut messages = search::search_excluding(session, criteria, Some(&dest))?;
     sp.finish();
+    search::ensure_all_uids_present(&criteria.uids, &messages, &criteria.folder)?;
     if let Some(account) = account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
@@ -174,7 +175,7 @@ mod tests {
         SearchCriteria {
             folder: "INBOX".into(),
             all_folders: false,
-            uid: None,
+            uids: Vec::new(),
             subject: None,
             from: None,
             to: None,
