@@ -56,7 +56,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | Command | Description | Extra flags |
 |---------|-------------|-------------|
 | `draft` | Save a new unsent draft; body is read from stdin | repeatable `--to`, `--cc`, `--bcc`, `--attach PATH`; `--subject`, `--html`, `--plain`, `--drafts-folder`, `--json` |
-| `reply UID` | Save an unsent reply-all draft; body is read from stdin | repeatable `--attach PATH`; `--folder`, `--html`, `--plain`, `--no-quote`, `--drafts-folder`, `--json` |
+| `reply UID` | Save an unsent reply draft (reply-all by default); body is read from stdin | `--sender-only`, repeatable `--to`, `--cc`, `--bcc`, `--attach PATH`; `--folder`, `--html`, `--plain`, `--no-quote`, `--drafts-folder`, `--json` |
 | `attachments UID` | List or save received attachments without marking the message seen | `--folder`, `--json`, `--save`, repeatable `--part PART`, `-o DIR`, `--force`, `--dry-run` |
 | `search` | Retrieve messages (sorted newest-first) | `-n/--limit`, `--json` |
 | `read` | Display message content without marking it seen | `-n/--limit` (default `1`), `--uid UID` (exact message in `--folder`; conflicts with `--all-folders`/`--limit`/`--all-accounts`), `--json` |
@@ -87,7 +87,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 - Pipe the new body through stdin. Do not pass it as a positional argument or build raw MIME.
 - Always pass the format explicitly: `--html` when the stdin body is HTML, `--plain` otherwise. Without either flag the account's `draft_format` config applies, which may be HTML.
 - For a new draft, pass at least one `--to`. Each `--to`, `--cc`, or `--bcc` occurrence is exactly one RFC mailbox; repeat flags for multiple recipients instead of comma-splitting.
-- For a reply, select one account, source `--folder` (default: the account's configured default folder), and source UID. Slashmail derives reply-all recipients, subject, and thread headers; there is no sender-only or recipient-override mode.
+- For a reply, select one account, source `--folder` (default: the account's configured default folder), and source UID. Slashmail derives reply-all recipients (excluding the configured sender), `Re:` subject, and thread headers (`In-Reply-To`, `References`) by default. Pass `--sender-only` to reply only to `Reply-To` (if present) or `From` with an empty derived `Cc`. Repeatable `--to`, `--cc`, and `--bcc` (each one RFC mailbox, validated before reading stdin or connecting) compose with `--sender-only`: `--to` replaces derived `To`, `--cc` replaces derived `Cc`, `--bcc` sets `Bcc`, omitted flags keep derived values, and explicit addresses are kept verbatim (allowing self-BCC).
 - Repeat `--attach PATH` for each exact local regular file. Quote paths containing spaces or shell metacharacters. Symlinks to regular files are accepted and expose the caller-supplied symlink basename; non-Unicode, control-bearing, and unsafe Unicode display names are rejected.
 - Attachments are eagerly snapshotted before stdin or IMAP work. Memory use can be several times their aggregate size, there is no fixed supported-size guarantee, and the mailbox provider may reject a large draft. Ordinary local failures abort before APPEND; do not promise recovery from process-level out-of-memory termination.
 - A reply attaches only the explicitly supplied local files; it never copies attachments from the source message. Successful creation still performs exactly one APPEND. Receipts retain the existing Account, Folder, UID, To, Cc, Bcc, and Subject fields and do not list attachments.
@@ -120,6 +120,11 @@ printf '%s\n' 'Thanks, this looks good.' |
 # Reply from another source folder without quoting
 printf '%s\n' 'Following up with one correction.' |
   slashmail reply --plain --account work --folder Archive --no-quote 1842
+
+# Reply only to the sender, adding explicit CC and self-BCC
+printf '%s\n' 'Sharing this directly with you.' |
+  slashmail reply --plain --account work --sender-only \
+    --cc boss@example.com --bcc me@example.com 1842
 
 # HTML reply to an explicit Drafts destination
 printf '%s\n' '<p>Thanks, this looks good.</p>' |

@@ -41,6 +41,10 @@ pub struct ReplyDraftInput<'a> {
     pub body: String,
     pub format: BodyFormat,
     pub quote_original: bool,
+    pub sender_only: bool,
+    pub to: Vec<Mailbox>,
+    pub cc: Vec<Mailbox>,
+    pub bcc: Vec<Mailbox>,
 }
 
 #[derive(Clone, Debug)]
@@ -371,8 +375,19 @@ pub fn compose_reply_draft_with_attachments(
     attachments: Vec<DraftAttachment>,
 ) -> Result<ComposedDraft> {
     validate_mailbox(&input.sender, "sender")?;
+    validate_mailboxes(&input.to, "To")?;
+    validate_mailboxes(&input.cc, "Cc")?;
+    validate_mailboxes(&input.bcc, "Bcc")?;
     let source = mailparse::parse_mail(input.source).context("Failed to parse reply source")?;
-    let context = derive_reply_context(&source, &input.sender, input.quote_original)?;
+    let context = derive_reply_context(
+        &source,
+        &input.sender,
+        input.quote_original,
+        input.sender_only,
+        input.to,
+        input.cc,
+    )?;
+    let bcc = dedup_mailboxes(input.bcc);
     let body = compose_reply_body(
         &input.body,
         input.format,
@@ -385,7 +400,7 @@ pub fn compose_reply_draft_with_attachments(
         sender: input.sender,
         to: context.to,
         cc: context.cc,
-        bcc: Vec::new(),
+        bcc,
         subject: context.subject,
         body,
         format: input.format,
@@ -480,36 +495,57 @@ fn derive_reply_context(
     source: &ParsedMail<'_>,
     sender: &Mailbox,
     quote_original: bool,
+    sender_only: bool,
+    explicit_to: Vec<Mailbox>,
+    explicit_cc: Vec<Mailbox>,
 ) -> Result<ReplyContext> {
     let from = parse_required_mailboxes(&source.headers.get_all_headers("From"), "From")?;
-    let reply_to_headers = source.headers.get_all_headers("Reply-To");
-    let primary = if reply_to_headers.is_empty() {
-        from.clone()
-    } else {
-        parse_required_mailboxes(&reply_to_headers, "Reply-To")?
-    };
-
-    let source_to = parse_optional_mailboxes(&source.headers.get_all_headers("To"), "To")?;
-    let source_cc = parse_optional_mailboxes(&source.headers.get_all_headers("Cc"), "Cc")?;
     let sender_key = address_key(sender);
 
     let mut to = Vec::new();
     let mut seen_to = HashSet::new();
-    for mailbox in primary.iter().chain(source_to.iter()) {
-        let key = address_key(mailbox);
-        if key != sender_key && seen_to.insert(key) {
-            to.push(mailbox.clone());
+    if explicit_to.is_empty() {
+        let reply_to_headers = source.headers.get_all_headers("Reply-To");
+        let primary = if reply_to_headers.is_empty() {
+            from.clone()
+        } else {
+            parse_required_mailboxes(&reply_to_headers, "Reply-To")?
+        };
+        let source_to = if sender_only {
+            Vec::new()
+        } else {
+            parse_optional_mailboxes(&source.headers.get_all_headers("To"), "To")?
+        };
+        for mailbox in primary.into_iter().chain(source_to) {
+            let key = address_key(&mailbox);
+            if key != sender_key && seen_to.insert(key) {
+                to.push(mailbox);
+            }
+        }
+    } else {
+        for mailbox in explicit_to {
+            if seen_to.insert(address_key(&mailbox)) {
+                to.push(mailbox);
+            }
         }
     }
 
-    let mut cc = Vec::new();
-    let mut seen_cc = HashSet::new();
-    for mailbox in source_cc {
-        let key = address_key(&mailbox);
-        if key != sender_key && !seen_to.contains(&key) && seen_cc.insert(key) {
-            cc.push(mailbox);
+    let cc = if !explicit_cc.is_empty() {
+        dedup_mailboxes(explicit_cc)
+    } else if sender_only {
+        Vec::new()
+    } else {
+        let source_cc = parse_optional_mailboxes(&source.headers.get_all_headers("Cc"), "Cc")?;
+        let mut cc = Vec::new();
+        let mut seen_cc = HashSet::new();
+        for mailbox in source_cc {
+            let key = address_key(&mailbox);
+            if key != sender_key && !seen_to.contains(&key) && seen_cc.insert(key) {
+                cc.push(mailbox);
+            }
         }
-    }
+        cc
+    };
 
     if to.is_empty() && cc.is_empty() {
         bail!("Reply has no recipient after excluding the sender");
@@ -882,6 +918,17 @@ fn validate_mailboxes(mailboxes: &[Mailbox], field: &str) -> Result<()> {
     Ok(())
 }
 
+fn dedup_mailboxes(mailboxes: Vec<Mailbox>) -> Vec<Mailbox> {
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for mailbox in mailboxes {
+        if seen.insert(address_key(&mailbox)) {
+            deduped.push(mailbox);
+        }
+    }
+    deduped
+}
+
 fn address_key(mailbox: &Mailbox) -> String {
     mailbox.email.to_string().to_ascii_lowercase()
 }
@@ -945,6 +992,10 @@ mod tests {
             },
             format,
             quote_original,
+            sender_only: false,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
         })
     }
 
@@ -1121,6 +1172,10 @@ Content-Type: text/plain; charset=utf-8\r\n\r\n\
             body: "<p>New reply</p>".to_string(),
             format: BodyFormat::Html,
             quote_original: true,
+            sender_only: false,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
         })
         .unwrap();
 
@@ -1171,6 +1226,10 @@ SOURCE-ATTACHMENT-BYTES\r\n\
                 body: "<p>New reply</p>".to_string(),
                 format: BodyFormat::Html,
                 quote_original: true,
+                sender_only: false,
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
             },
             vec![attachment(
                 "explicit.dat",
@@ -1916,5 +1975,176 @@ References: <\"root.1\"@example.com> <\"mid\\@2\"@example.com>\r\n\r\nBody";
             header_value(&parsed, "References").as_deref(),
             Some("<\"root.1\"@example.com> <\"mid\\@2\"@example.com> <\"child@id\"@example.com>")
         );
+    }
+
+    fn emails(mailboxes: &[Mailbox]) -> Vec<String> {
+        mailboxes.iter().map(|m| m.email.to_string()).collect()
+    }
+
+    #[test]
+    fn reply_sender_only_uses_from_or_reply_to_and_drops_other_recipients() {
+        let with_from = b"From: Sender <sender@example.com>\r\n\
+To: Me <me@example.com>, Other <other@example.com>\r\n\
+Cc: Team <team@example.com>\r\n\
+Subject: Topic\r\n\
+Message-ID: <parent@example.com>\r\n\r\nBody";
+
+        let composed = compose_reply_draft(ReplyDraftInput {
+            sender: mailbox("Me <me@example.com>"),
+            source: with_from,
+            body: "Reply".to_string(),
+            format: BodyFormat::Plain,
+            quote_original: false,
+            sender_only: true,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(emails(&composed.to), ["sender@example.com"]);
+        assert!(composed.cc.is_empty());
+        assert!(composed.bcc.is_empty());
+
+        let with_reply_to = b"From: Sender <sender@example.com>\r\n\
+Reply-To: Support <support@example.com>\r\n\
+To: Me <me@example.com>, Other <other@example.com>\r\n\
+Cc: Team <team@example.com>\r\n\
+Subject: Topic\r\n\r\nBody";
+
+        let composed = compose_reply_draft(ReplyDraftInput {
+            sender: mailbox("Me <me@example.com>"),
+            source: with_reply_to,
+            body: "Reply".to_string(),
+            format: BodyFormat::Plain,
+            quote_original: false,
+            sender_only: true,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(emails(&composed.to), ["support@example.com"]);
+        assert!(composed.cc.is_empty());
+    }
+
+    #[test]
+    fn reply_explicit_overrides_replace_recipients_and_compose_with_sender_only() {
+        let source = b"From: Sender <sender@example.com>\r\n\
+To: Me <me@example.com>, Other <other@example.com>\r\n\
+Cc: Team <team@example.com>, Extra <extra@example.com>\r\n\
+Subject: Topic\r\n\
+Message-ID: <parent@example.com>\r\n\
+References: <root@example.com>\r\n\r\nBody";
+
+        // Explicit --to replaces derived To, keeps sender verbatim, deduplicates by address_key,
+        // and derived Cc excludes addresses present in final To.
+        let composed = compose_reply_draft(ReplyDraftInput {
+            sender: mailbox("Me <me@example.com>"),
+            source,
+            body: "Reply".to_string(),
+            format: BodyFormat::Plain,
+            quote_original: false,
+            sender_only: false,
+            to: vec![
+                mailbox("Team Override <team@example.com>"),
+                mailbox("TEAM@example.com"),
+                mailbox("Me <me@example.com>"),
+            ],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(
+            composed
+                .to
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Team Override <team@example.com>", "Me <me@example.com>"]
+        );
+        assert_eq!(emails(&composed.cc), ["extra@example.com"]);
+
+        // --sender-only composes with explicit --cc and --bcc (including self-BCC).
+        let composed = compose_reply_draft(ReplyDraftInput {
+            sender: mailbox("Me <me@example.com>"),
+            source,
+            body: "Reply".to_string(),
+            format: BodyFormat::Plain,
+            quote_original: false,
+            sender_only: true,
+            to: Vec::new(),
+            cc: vec![
+                mailbox("Manager <mgr@example.com>"),
+                mailbox("MGR@example.com"),
+                mailbox("Me <me@example.com>"),
+            ],
+            bcc: vec![
+                mailbox("Me <me@example.com>"),
+                mailbox("ME@example.com"),
+                mailbox("archive@example.com"),
+            ],
+        })
+        .unwrap();
+        assert_eq!(emails(&composed.to), ["sender@example.com"]);
+        assert_eq!(
+            composed
+                .cc
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Manager <mgr@example.com>", "Me <me@example.com>"]
+        );
+        assert_eq!(
+            composed
+                .bcc
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["Me <me@example.com>", "archive@example.com"]
+        );
+
+        let parsed = mailparse::parse_mail(&composed.bytes).unwrap();
+        assert_eq!(
+            header_value(&parsed, "Bcc").as_deref(),
+            Some("Me <me@example.com>, archive@example.com")
+        );
+        assert_eq!(
+            header_value(&parsed, "In-Reply-To").as_deref(),
+            Some("<parent@example.com>")
+        );
+        assert_eq!(
+            header_value(&parsed, "References").as_deref(),
+            Some("<root@example.com> <parent@example.com>")
+        );
+    }
+
+    #[test]
+    fn reply_sender_only_on_self_authored_message_fails_even_with_other_to_or_bcc() {
+        let self_authored = b"From: Me <me@example.com>\r\n\
+To: Alice <alice@example.com>\r\n\
+Cc: Bob <bob@example.com>\r\n\
+Subject: Sent note\r\n\r\nBody";
+
+        // Default reply-all still reaches Alice and Bob.
+        let default_reply = compose_reply(self_authored, BodyFormat::Plain, false).unwrap();
+        assert_eq!(emails(&default_reply.to), ["alice@example.com"]);
+        assert_eq!(emails(&default_reply.cc), ["bob@example.com"]);
+
+        // --sender-only excludes self and omits To/Cc, leaving no visible recipients.
+        let err = compose_reply_draft(ReplyDraftInput {
+            sender: mailbox("Me <me@example.com>"),
+            source: self_authored,
+            body: "Reply".to_string(),
+            format: BodyFormat::Plain,
+            quote_original: false,
+            sender_only: true,
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: vec![mailbox("me@example.com")],
+        })
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Reply has no recipient after excluding the sender"));
     }
 }

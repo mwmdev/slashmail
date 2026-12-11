@@ -3587,3 +3587,109 @@ fn uid_conflicts_exit_2_without_connecting() {
         );
     }
 }
+
+#[test]
+fn reply_sender_only_with_cc_and_self_bcc_appends_expected_headers_and_receipt() {
+    use mailparse::MailHeaderMap;
+
+    let source = b"From: Sender <sender@example.com>\r\n\
+To: user@example.com, Other <other@example.com>\r\n\
+Cc: Team <team@example.com>\r\n\
+Subject: Thread topic\r\n\
+Message-ID: <parent@example.com>\r\n\
+References: <root@example.com>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Original body";
+    let state = State::new("IMAP4rev1 UIDPLUS")
+        .mailbox("INBOX", &[Some(10)], &[raw_message(4, source)])
+        .special("My Drafts", "\\HasNoChildren \\Drafts");
+
+    let (output, server) = run_with_stdin(
+        state,
+        &[
+            "reply",
+            "--sender-only",
+            "--cc",
+            "manager@example.com",
+            "--bcc",
+            "user@example.com",
+            "--json",
+            "4",
+        ],
+        "Private follow-up",
+    );
+    assert_success(&output);
+
+    let receipt: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(receipt["folder"], "My Drafts");
+    assert_eq!(receipt["uid"], 1);
+    assert_eq!(receipt["subject"], "Re: Thread topic");
+    assert_eq!(
+        receipt["to"],
+        serde_json::json!(["Sender <sender@example.com>"])
+    );
+    assert_eq!(receipt["cc"], serde_json::json!(["manager@example.com"]));
+    assert_eq!(receipt["bcc"], serde_json::json!(["user@example.com"]));
+
+    let drafts_idx = server.find("My Drafts").unwrap();
+    assert_eq!(server.mailboxes[drafts_idx].messages.len(), 1);
+    let parsed = mailparse::parse_mail(&server.mailboxes[drafts_idx].messages[0].raw).unwrap();
+    assert_eq!(
+        parsed.headers.get_first_value("To").as_deref(),
+        Some("Sender <sender@example.com>")
+    );
+    assert_eq!(
+        parsed.headers.get_first_value("Cc").as_deref(),
+        Some("manager@example.com")
+    );
+    assert_eq!(
+        parsed.headers.get_first_value("Bcc").as_deref(),
+        Some("user@example.com")
+    );
+    assert_eq!(
+        parsed.headers.get_first_value("In-Reply-To").as_deref(),
+        Some("<parent@example.com>")
+    );
+    assert_eq!(
+        parsed.headers.get_first_value("References").as_deref(),
+        Some("<root@example.com> <parent@example.com>")
+    );
+}
+
+#[test]
+fn reply_invalid_recipient_flag_fails_before_connecting() {
+    let state = State::new("IMAP4rev1 UIDPLUS")
+        .mailbox("INBOX", &[Some(10)], &[message(1, "Source topic")])
+        .special("My Drafts", "\\HasNoChildren \\Drafts");
+
+    let (output, server) =
+        run_with_stdin(state, &["reply", "--to", "not-an-email", "1"], "Reply body");
+    assert_failure(&output, "Invalid To mailbox");
+    assert!(
+        server.commands.is_empty(),
+        "invalid --to should fail before connecting, got: {:?}",
+        server.commands
+    );
+}
+
+#[test]
+fn reply_sender_only_on_self_authored_message_fails_before_append() {
+    let source = b"From: user@example.com\r\n\
+To: alice@example.com\r\n\
+Subject: Sent note\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Original body";
+    let state = State::new("IMAP4rev1 UIDPLUS")
+        .mailbox("INBOX", &[Some(10)], &[raw_message(4, source)])
+        .special("My Drafts", "\\HasNoChildren \\Drafts");
+
+    let (output, server) = run_with_stdin(state, &["reply", "--sender-only", "4"], "Follow-up");
+    assert_failure(&output, "Reply has no recipient after excluding the sender");
+    assert!(
+        !server.commands.iter().any(|c| c.starts_with("APPEND ")),
+        "should fail before APPEND, got: {:?}",
+        server.commands
+    );
+    let drafts_idx = server.find("My Drafts").unwrap();
+    assert!(server.mailboxes[drafts_idx].messages.is_empty());
+}

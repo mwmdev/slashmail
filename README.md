@@ -183,15 +183,27 @@ printf '%s\n' 'Please review the attached proposal.' |
 printf '%s\n' 'Thanks, this looks good to me.' |
   slashmail reply --account work --no-quote 1842
 
+# Reply only to the sender of UID 1842, with explicit CC and BCC
+printf '%s\n' 'Sharing this directly with you.' |
+  slashmail reply --account work --sender-only \
+    --cc manager@example.com --bcc user@company.com 1842
+
 # Create an HTML draft
 printf '%s\n' '<p>Please review the <strong>proposal</strong>.</p>' |
   slashmail draft --html --to client@example.com --subject "Proposal"
 ```
 
-Replies use reply-all behavior, exclude the configured sender, preserve
-available thread metadata, and quote the original by default. Use `--folder`
-to select the source folder and `--no-quote` to omit the quote. The source
-message remains unchanged.
+Replies use reply-all behavior by default, exclude the configured sender from
+auto-derived recipients, preserve available thread metadata (`In-Reply-To`,
+`References`) and `Re:` subject normalization, and quote the original message.
+Pass `--sender-only` to reply only to `Reply-To` (if present) or `From` with
+an empty derived `Cc`. Repeatable `--to`, `--cc`, and `--bcc` flags (one RFC
+mailbox per occurrence, validated before reading stdin or connecting) override
+or extend recipients: `--to` replaces derived `To`, `--cc` replaces derived
+`Cc`, `--bcc` sets `Bcc`, and omitted flags keep their derived values. They
+compose with `--sender-only`, and explicitly supplied addresses are kept
+verbatim (allowing self-BCC). Use `--folder` to select the source folder and
+`--no-quote` to omit the quote. The source message remains unchanged.
 
 Each `--attach` value must name a local regular file. Globs, directories, and
 URLs are not supported, and attachments from the original message are not

@@ -166,6 +166,22 @@ struct ReplyArgs {
     #[arg(short, long)]
     folder: Option<String>,
 
+    /// Reply only to the sender (Reply-To, or From), omitting other To/Cc recipients
+    #[arg(long)]
+    sender_only: bool,
+
+    /// Override derived To recipients (repeat once per recipient)
+    #[arg(long)]
+    to: Vec<String>,
+
+    /// Override derived Cc recipients (repeat once per recipient)
+    #[arg(long)]
+    cc: Vec<String>,
+
+    /// Bcc mailbox (repeat once per recipient)
+    #[arg(long)]
+    bcc: Vec<String>,
+
     /// Treat stdin as an HTML body (overrides draft_format)
     #[arg(long, conflicts_with = "plain")]
     html: bool,
@@ -1031,6 +1047,9 @@ fn cmd_draft(account: &config::ResolvedAccount, args: &DraftArgs) -> Result<()> 
 
 fn cmd_reply(account: &config::ResolvedAccount, args: &ReplyArgs) -> Result<()> {
     let sender = draft_sender(account)?;
+    let to = parse_recipient_flags(&args.to, "To")?;
+    let cc = parse_recipient_flags(&args.cc, "Cc")?;
+    let bcc = parse_recipient_flags(&args.bcc, "Bcc")?;
     let (credential, attachments, body) = prepare_draft_with(
         account,
         &args.attach,
@@ -1052,6 +1071,10 @@ fn cmd_reply(account: &config::ResolvedAccount, args: &ReplyArgs) -> Result<()> 
             body,
             format: draft_body_format(args.html, args.plain, account.draft_format),
             quote_original: !args.no_quote,
+            sender_only: args.sender_only,
+            to,
+            cc,
+            bcc,
         },
         attachments,
     )?;
@@ -2638,6 +2661,19 @@ mod tests {
             "42",
             "--folder",
             "Archive",
+            "--sender-only",
+            "--to",
+            "alice@example.com",
+            "--to",
+            "Bob <bob@example.com>",
+            "--cc",
+            "carol@example.com",
+            "--cc",
+            "dave@example.com",
+            "--bcc",
+            "me@example.com",
+            "--bcc",
+            "archive@example.com",
             "--html",
             "--no-quote",
             "--drafts-folder",
@@ -2649,15 +2685,26 @@ mod tests {
         };
         assert_eq!(args.uid, 42);
         assert_eq!(args.folder.as_deref(), Some("Archive"));
+        assert!(args.sender_only);
+        assert_eq!(args.to, ["alice@example.com", "Bob <bob@example.com>"]);
+        assert_eq!(args.cc, ["carol@example.com", "dave@example.com"]);
+        assert_eq!(args.bcc, ["me@example.com", "archive@example.com"]);
         assert!(args.html);
         assert!(args.no_quote);
         assert!(
             Cli::try_parse_from(["slashmail", "reply", "42", "--subject", "override"]).is_err()
         );
-        assert!(
-            Cli::try_parse_from(["slashmail", "reply", "42", "--to", "other@example.com"]).is_err()
-        );
         assert!(Cli::try_parse_from(["slashmail", "reply", "0"]).is_err());
+
+        // Recipient flags are all optional on reply.
+        let bare = Cli::try_parse_from(["slashmail", "reply", "42"]).unwrap();
+        let Commands::Reply(bare_args) = bare.command else {
+            panic!("expected reply command")
+        };
+        assert!(!bare_args.sender_only);
+        assert!(bare_args.to.is_empty());
+        assert!(bare_args.cc.is_empty());
+        assert!(bare_args.bcc.is_empty());
     }
 
     #[test]
