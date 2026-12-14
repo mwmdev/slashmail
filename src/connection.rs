@@ -2,18 +2,21 @@
 // Clippy's `result_large_err` threshold on Windows SChannel.
 #![allow(clippy::result_large_err)]
 
-use crate::draft::{AppendAttempt, DraftMailboxSession, HeaderFetch, MailboxListing};
-use crate::search;
-use anyhow::{Context, Result};
+pub use crate::model::MailboxCounts;
+use crate::model::{
+    imap_quote, validate_folder_name, validate_query_literals, AppendAttempt, FetchedHeader,
+    HeaderFetch, ListedMailbox, MailboxListing, MessageFetch, OpenedMailbox, QuotaResource,
+    SortOutcome, ValidatedMailbox,
+};
+use anyhow::{bail, Context, Result};
+use imap::types::Flag;
 use imap::Session;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-pub type PlainSession = Session<TcpStream>;
-pub type TlsSession = Session<native_tls::TlsStream<TcpStream>>;
 
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -183,6 +186,34 @@ enum Inner {
     ),
 }
 
+/// An authenticated IMAP session.
+///
+/// Raw mailbox selection, UID mutation, and arbitrary `FETCH` primitives are
+/// private to this module; callers must open a [`VerifiedReadMailbox`] or
+/// [`VerifiedWriteMailbox`] so read-only `BODY.PEEK` fetches, server-listed
+/// mailbox names, and `UIDVALIDITY` checks are enforced at compile time.
+///
+/// # Compile-time invariants
+///
+/// Direct UID mutations on `ImapSession` (without `select_verified`) do not compile:
+///
+/// ```compile_fail
+/// use slashmail::connection::ImapSession;
+///
+/// fn mutate_without_verification(session: &mut ImapSession) {
+///     let _ = session.uid_store("1", "+FLAGS (\\Seen)");
+/// }
+/// ```
+///
+/// Raw `BODY[]` fetches on `ImapSession` do not compile:
+///
+/// ```compile_fail
+/// use slashmail::connection::ImapSession;
+///
+/// fn raw_body_fetch(session: &mut ImapSession) {
+///     let _ = session.uid_fetch("1", "BODY[]");
+/// }
+/// ```
 pub struct ImapSession {
     inner: Inner,
     capabilities: HashSet<String>,
@@ -192,6 +223,46 @@ pub struct ImapSession {
     /// and `Starred` are views of messages that also sit in exactly one
     /// regular folder.
     proton_bridge: bool,
+}
+
+/// A mailbox opened read-only via `EXAMINE`.
+///
+/// Every header/body fetch hardcodes `BODY.PEEK` so read-only operations never
+/// set `\Seen`, and unsolicited `FETCH` responses for unrequested UIDs are
+/// discarded before returning to callers.
+///
+/// # Compile-time invariants
+///
+/// Raw `BODY[]` fetches are not exposed on `VerifiedReadMailbox`:
+///
+/// ```compile_fail
+/// use slashmail::connection::VerifiedReadMailbox;
+///
+/// fn fetch_marking_seen(mailbox: &mut VerifiedReadMailbox<'_>) {
+///     let _ = mailbox.uid_fetch("1", "BODY[]");
+/// }
+/// ```
+pub struct VerifiedReadMailbox<'a> {
+    session: &'a mut ImapSession,
+    opened: OpenedMailbox,
+}
+
+/// A server-listed mailbox opened read-write via `SELECT` after verifying that
+/// its `UIDVALIDITY` matches the search-time snapshot.
+///
+/// # Compile-time invariants
+///
+/// Passing a raw `&str` destination to `move_uids` fails to compile:
+///
+/// ```compile_fail
+/// use slashmail::connection::VerifiedWriteMailbox;
+///
+/// fn move_to_raw_str(mailbox: &mut VerifiedWriteMailbox<'_>) {
+///     let _ = mailbox.move_uids("1", "Trash");
+/// }
+/// ```
+pub struct VerifiedWriteMailbox<'a> {
+    session: &'a mut ImapSession,
 }
 
 impl ImapSession {
@@ -208,7 +279,7 @@ impl ImapSession {
     }
 
     fn format_mailbox_arg(&self, mailbox: &str) -> Result<String> {
-        search::validate_folder_name(mailbox)?;
+        validate_folder_name(mailbox)?;
         if !mailbox.is_ascii()
             && !self.utf8_enabled
             && self.can_send_non_sync_literal(mailbox.len())
@@ -223,7 +294,98 @@ impl ImapSession {
         !mailbox.is_ascii() && !self.utf8_enabled && self.can_send_non_sync_literal(mailbox.len())
     }
 
-    pub fn create(&mut self, mailbox: &str) -> imap::error::Result<()> {
+    /// EXAMINE a server-listed mailbox read-only (for search / multi-folder count).
+    pub fn examine_listed(&mut self, folder: &ListedMailbox) -> Result<VerifiedReadMailbox<'_>> {
+        let opened = self.examine(folder.as_str())?;
+        Ok(VerifiedReadMailbox {
+            session: self,
+            opened: OpenedMailbox {
+                uid_validity: opened.uid_validity,
+                exists: opened.exists,
+            },
+        })
+    }
+
+    /// EXAMINE a server-listed mailbox read-only and require `UIDVALIDITY` to
+    /// match the search-time snapshot (for read / export).
+    pub fn examine_verified(
+        &mut self,
+        folder: &ListedMailbox,
+        expected_uid_validity: NonZeroU32,
+    ) -> Result<VerifiedReadMailbox<'_>> {
+        let shown = crate::utf7::display(folder.as_str());
+        let opened = self
+            .examine(folder.as_str())
+            .with_context(|| format!("Failed to examine '{shown}'"))?;
+        if opened.uid_validity != Some(expected_uid_validity.get()) {
+            bail!("Mailbox UIDVALIDITY changed; search again before acting ('{shown}')");
+        }
+        Ok(VerifiedReadMailbox {
+            session: self,
+            opened: OpenedMailbox {
+                uid_validity: opened.uid_validity,
+                exists: opened.exists,
+            },
+        })
+    }
+
+    /// EXAMINE a validated (possibly server-unlisted) source folder read-only
+    /// (for reply / attachments / single-folder count).
+    pub fn examine_source(&mut self, folder: &ValidatedMailbox) -> Result<VerifiedReadMailbox<'_>> {
+        let opened = self.examine(folder.as_str())?;
+        Ok(VerifiedReadMailbox {
+            session: self,
+            opened: OpenedMailbox {
+                uid_validity: opened.uid_validity,
+                exists: opened.exists,
+            },
+        })
+    }
+
+    /// SELECT a server-listed mailbox read-write and require `UIDVALIDITY` to
+    /// match the search-time snapshot (for delete / move / mark).
+    ///
+    /// # Compile-time invariants
+    ///
+    /// Passing a raw `&str` instead of a [`ListedMailbox`] fails to compile:
+    ///
+    /// ```compile_fail
+    /// use std::num::NonZeroU32;
+    /// use slashmail::connection::ImapSession;
+    ///
+    /// fn select_raw_str(session: &mut ImapSession) {
+    ///     let uid_validity = NonZeroU32::new(1).unwrap();
+    ///     let _ = session.select_verified("INBOX", uid_validity);
+    /// }
+    /// ```
+    ///
+    /// Passing a plain `u32` (such as `0`) instead of [`NonZeroU32`] fails to compile:
+    ///
+    /// ```compile_fail
+    /// use slashmail::connection::ImapSession;
+    /// use slashmail::model::ListedMailbox;
+    ///
+    /// fn select_with_zero_u32(session: &mut ImapSession, folder: &ListedMailbox) {
+    ///     let _ = session.select_verified(folder, 0_u32);
+    /// }
+    /// ```
+    pub fn select_verified(
+        &mut self,
+        folder: &ListedMailbox,
+        expected_uid_validity: NonZeroU32,
+    ) -> Result<VerifiedWriteMailbox<'_>> {
+        let shown = crate::utf7::display(folder.as_str());
+        let opened = self
+            .select(folder.as_str())
+            .with_context(|| format!("Failed to select '{shown}'"))?;
+        if opened.uid_validity != Some(expected_uid_validity.get()) {
+            bail!("Mailbox UIDVALIDITY changed; search again before acting ('{shown}')");
+        }
+        Ok(VerifiedWriteMailbox { session: self })
+    }
+
+    #[cfg(any(test, feature = "integration-tests"))]
+    fn create(&mut self, mailbox: &str) -> imap::error::Result<()> {
         validate_mailbox_arg(mailbox)?;
         if self.use_mailbox_literal(mailbox) {
             let cmd = format!("CREATE {{{}+}}\r\n{mailbox}", mailbox.len());
@@ -235,7 +397,7 @@ impl ImapSession {
         }
     }
 
-    pub fn select(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
+    fn select(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
         validate_mailbox_arg(mailbox)?;
         if self.use_mailbox_literal(mailbox) {
             let cmd = format!("SELECT {{{}+}}\r\n{mailbox}", mailbox.len());
@@ -251,7 +413,7 @@ impl ImapSession {
         }
     }
 
-    pub fn examine(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
+    fn examine(&mut self, mailbox: &str) -> imap::error::Result<imap::types::Mailbox> {
         validate_mailbox_arg(mailbox)?;
         if self.use_mailbox_literal(mailbox) {
             let cmd = format!("EXAMINE {{{}+}}\r\n{mailbox}", mailbox.len());
@@ -269,10 +431,14 @@ impl ImapSession {
 
     /// Run `UID SEARCH`. Queries containing UTF-8 literals declare
     /// `CHARSET UTF-8` unless RFC 6855 `UTF8=ACCEPT` has been enabled, and
-    /// must pass `search::ensure_query_supported`, so no continuation is
+    /// must pass `validate_query_literals`, so no continuation is
     /// needed.
-    pub fn uid_search(&mut self, query: &str) -> Result<HashSet<u32>> {
-        search::ensure_query_supported(self, query)?;
+    fn uid_search(&mut self, query: &str) -> Result<HashSet<u32>> {
+        validate_query_literals(
+            self.has_capability("LITERAL+"),
+            self.has_capability("LITERAL-"),
+            query,
+        )?;
         let command = if query.is_ascii() || self.utf8_enabled {
             std::borrow::Cow::Borrowed(query)
         } else {
@@ -285,7 +451,7 @@ impl ImapSession {
         Ok(uids)
     }
 
-    pub fn uid_fetch(
+    fn uid_fetch(
         &mut self,
         uid_set: &str,
         query: &str,
@@ -296,7 +462,7 @@ impl ImapSession {
         }
     }
 
-    pub fn uid_mv(&mut self, uid_set: &str, dest: &str) -> imap::error::Result<()> {
+    fn uid_mv(&mut self, uid_set: &str, dest: &str) -> imap::error::Result<()> {
         validate_mailbox_arg(dest)?;
         if self.use_mailbox_literal(dest) {
             let cmd = format!("UID MOVE {uid_set} {{{}+}}\r\n{dest}", dest.len());
@@ -310,7 +476,7 @@ impl ImapSession {
 
     /// UID COPY with the destination sent as a literal (for non-ASCII names
     /// when LITERAL+/LITERAL- permits) or an escaped quoted string.
-    pub fn uid_copy(&mut self, uid_set: &str, dest: &str) -> Result<()> {
+    fn uid_copy(&mut self, uid_set: &str, dest: &str) -> Result<()> {
         let mailbox = self.format_mailbox_arg(dest)?;
         match &mut self.inner {
             Inner::Plain(s, _) => s.uid_copy(uid_set, &mailbox)?,
@@ -319,7 +485,7 @@ impl ImapSession {
         Ok(())
     }
 
-    pub fn uid_store(&mut self, uid_set: &str, query: &str) -> imap::error::Result<()> {
+    fn uid_store(&mut self, uid_set: &str, query: &str) -> imap::error::Result<()> {
         match &mut self.inner {
             Inner::Plain(s, _) => {
                 s.uid_store(uid_set, query)?;
@@ -333,7 +499,7 @@ impl ImapSession {
     }
 
     /// Expunge only the given UIDs (RFC 4315 UID EXPUNGE).
-    pub fn uid_expunge(&mut self, uid_set: &str) -> imap::error::Result<()> {
+    fn uid_expunge(&mut self, uid_set: &str) -> imap::error::Result<()> {
         match &mut self.inner {
             Inner::Plain(s, _) => {
                 s.uid_expunge(uid_set)?;
@@ -358,7 +524,7 @@ impl ImapSession {
     /// Gmail's `X-GM-MSGID` for each UID of `uid_set` in the selected
     /// mailbox. Gmail lists a message once per label, and the ID is the same
     /// in every label folder. UIDs the server omits are absent.
-    pub fn gmail_message_ids(&mut self, uid_set: &str) -> Result<HashMap<u32, u64>> {
+    fn gmail_message_ids(&mut self, uid_set: &str) -> Result<HashMap<u32, u64>> {
         let data =
             self.run_command_and_read_response(&format!("UID FETCH {uid_set} (UID X-GM-MSGID)"))?;
         let mut ids = HashMap::new();
@@ -386,29 +552,39 @@ impl ImapSession {
         self.proton_bridge
     }
 
-    pub fn get_quota_root(
-        &mut self,
-        mailbox: &str,
-    ) -> imap::error::Result<imap::types::QuotaRootResponse> {
-        validate_mailbox_arg(mailbox)?;
-        match &mut self.inner {
+    /// Query IMAP quota resources (`GETQUOTAROOT`) for `mailbox`.
+    pub fn quota_resources(&mut self, mailbox: &str) -> Result<Vec<QuotaResource>> {
+        validate_folder_name(mailbox)?;
+        let response = match &mut self.inner {
             Inner::Plain(s, _) => s.get_quota_root(mailbox),
             Inner::Tls(s, _) => s.get_quota_root(mailbox),
         }
+        .context("GETQUOTAROOT failed")?;
+        Ok(response
+            .quotas()
+            .iter()
+            .flat_map(|quota| quota.resources.iter())
+            .map(|resource| QuotaResource {
+                name: resource.name.to_string(),
+                used: resource.usage,
+                limit: resource.limit,
+            })
+            .collect())
     }
 
-    pub fn logout(&mut self) -> imap::error::Result<()> {
+    pub fn logout(&mut self) -> Result<()> {
         match &mut self.inner {
-            Inner::Plain(s, _) => s.logout(),
-            Inner::Tls(s, _) => s.logout(),
+            Inner::Plain(s, _) => s.logout()?,
+            Inner::Tls(s, _) => s.logout()?,
         }
+        Ok(())
     }
 
     pub fn has_capability(&self, cap: &str) -> bool {
         self.capabilities.contains(&cap.to_uppercase())
     }
 
-    pub fn run_command_and_read_response(&mut self, command: &str) -> imap::error::Result<Vec<u8>> {
+    fn run_command_and_read_response(&mut self, command: &str) -> imap::error::Result<Vec<u8>> {
         match &mut self.inner {
             Inner::Plain(s, _) => s.run_command_and_read_response(command),
             Inner::Tls(s, _) => s.run_command_and_read_response(command),
@@ -417,17 +593,17 @@ impl ImapSession {
 
     /// Fail unless the server can move messages without touching unrelated
     /// `\Deleted` messages: MOVE, or UIDPLUS for a UID-scoped fallback.
-    pub fn ensure_safe_move_supported(&self) -> anyhow::Result<()> {
+    pub fn ensure_safe_move_supported(&self) -> Result<()> {
         if self.has_capability("MOVE") || self.has_capability("UIDPLUS") {
             return Ok(());
         }
-        anyhow::bail!("Safe move requires server support for MOVE or UIDPLUS")
+        bail!("Safe move requires server support for MOVE or UIDPLUS")
     }
 
     /// Move UIDs to dest. Without MOVE, falls back to UID COPY, STORE
     /// `\Deleted`, and UID EXPUNGE of exactly the same UID set. The fallback is
     /// not atomic: a failure is reported with its phase and never retried.
-    pub fn uid_move_or_fallback(&mut self, uid_set: &str, dest: &str) -> anyhow::Result<()> {
+    fn uid_move_or_fallback(&mut self, uid_set: &str, dest: &str) -> Result<()> {
         self.ensure_safe_move_supported()?;
         if self.has_capability("MOVE") {
             self.uid_mv(uid_set, dest).context("UID MOVE failed")?;
@@ -438,6 +614,253 @@ impl ImapSession {
             self.uid_expunge(uid_set)
                 .context("UID EXPUNGE failed after COPY and STORE")?;
         }
+        Ok(())
+    }
+}
+
+impl VerifiedReadMailbox<'_> {
+    pub fn opened(&self) -> &OpenedMailbox {
+        &self.opened
+    }
+
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.session.has_capability(cap)
+    }
+
+    pub fn uid_search(&mut self, query: &str) -> Result<HashSet<u32>> {
+        self.session.uid_search(query)
+    }
+
+    /// Try `UID SORT (REVERSE DATE) UTF-8 <query>`. Returns
+    /// [`SortOutcome::Unsupported`] when the server does not advertise `SORT`,
+    /// [`SortOutcome::Rejected`] when the server rejects or sends an
+    /// unparseable `SORT` response, or `Err` on transport failure.
+    pub fn try_uid_sort(&mut self, query: &str) -> Result<SortOutcome> {
+        if !self.session.has_capability("SORT") {
+            return Ok(SortOutcome::Unsupported);
+        }
+        validate_query_literals(
+            self.session.has_capability("LITERAL+"),
+            self.session.has_capability("LITERAL-"),
+            query,
+        )?;
+        let cmd = format!("UID SORT (REVERSE DATE) UTF-8 {query}");
+        match self.session.run_command_and_read_response(&cmd) {
+            Ok(data) => match parse_sort_response(&data) {
+                Ok(uids) => Ok(SortOutcome::Sorted(uids)),
+                Err(error) => Ok(SortOutcome::Rejected(error.to_string())),
+            },
+            Err(
+                error @ (imap::error::Error::No(_)
+                | imap::error::Error::Bad(_)
+                | imap::error::Error::Parse(_)),
+            ) => Ok(SortOutcome::Rejected(error.to_string())),
+            Err(error) => Err(error).context("IMAP SORT failed"),
+        }
+    }
+
+    pub fn gmail_message_ids(&mut self, uid_set: &str) -> Result<HashMap<u32, u64>> {
+        self.session.gmail_message_ids(uid_set)
+    }
+
+    /// Fetch headers, flags, size, and internal date for `uid_set` using
+    /// `BODY.PEEK`, dropping unsolicited `FETCH` responses for unrequested
+    /// UIDs or responses without header data.
+    ///
+    /// Returns `(headers, had_invalid_uid)` where `had_invalid_uid` indicates
+    /// whether any response carried a missing or zero UID.
+    pub fn fetch_message_headers(
+        &mut self,
+        uid_set: &str,
+        requested: &HashSet<u32>,
+    ) -> Result<(Vec<FetchedHeader>, bool)> {
+        let fetches = self
+            .session
+            .uid_fetch(
+                uid_set,
+                "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)])",
+            )
+            .context("IMAP FETCH failed")?;
+
+        let mut headers = Vec::new();
+        let mut had_invalid_uid = false;
+        for fetch in fetches.iter() {
+            let uid = match fetch.uid {
+                Some(u) if u > 0 => u,
+                _ => {
+                    had_invalid_uid = true;
+                    continue;
+                }
+            };
+            if !requested.contains(&uid) {
+                continue;
+            }
+            let Some(header_bytes) = fetch.header() else {
+                continue;
+            };
+            let flags = fetch.flags();
+            headers.push(FetchedHeader {
+                uid,
+                header_bytes: header_bytes.to_vec(),
+                size: fetch.size.unwrap_or(0),
+                seen: has_system_flag(flags, Flag::Seen, "\\Seen"),
+                answered: has_system_flag(flags, Flag::Answered, "\\Answered"),
+                flagged: has_system_flag(flags, Flag::Flagged, "\\Flagged"),
+                arrival: fetch.internal_date().map(|date| date.timestamp()),
+            });
+        }
+        Ok((headers, had_invalid_uid))
+    }
+
+    /// Fetch full raw RFC 5322 message bodies for `uid_set` using
+    /// `BODY.PEEK[]`, dropping unsolicited UIDs and responses without body
+    /// bytes.
+    pub fn fetch_raw_bodies(
+        &mut self,
+        uid_set: &str,
+        requested: &HashSet<u32>,
+    ) -> Result<Vec<MessageFetch>> {
+        let fetches = self.session.uid_fetch(uid_set, "BODY.PEEK[]")?;
+        Ok(fetches
+            .iter()
+            .filter_map(|fetch| {
+                let uid = fetch.uid.filter(|uid| requested.contains(uid))?;
+                let body = fetch.body()?;
+                Some(MessageFetch {
+                    uid: Some(uid),
+                    body: Some(body.to_vec()),
+                })
+            })
+            .collect())
+    }
+}
+
+impl VerifiedWriteMailbox<'_> {
+    /// The UIDs of `uid_set` that still exist in the selected mailbox. UID
+    /// commands silently ignore missing UIDs, so actions run on and report
+    /// only these.
+    pub fn existing_uids(&mut self, uid_set: &str) -> Result<Vec<u32>> {
+        let mut uids: Vec<u32> = self
+            .session
+            .uid_search(&format!("UID {uid_set}"))
+            .context("IMAP SEARCH failed")?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
+        Ok(uids)
+    }
+
+    /// Move `uid_set` to a server-listed destination mailbox using `UID MOVE`
+    /// or the verified `UIDPLUS` fallback (`COPY` + `STORE \Deleted` +
+    /// `UID EXPUNGE`).
+    pub fn move_uids(&mut self, uid_set: &str, dest: &ListedMailbox) -> Result<()> {
+        self.session.uid_move_or_fallback(uid_set, dest.as_str())
+    }
+
+    /// Apply an IMAP `UID STORE` flag expression (such as `+FLAGS (\Seen)`) to
+    /// `uid_set`.
+    pub fn store_flags(&mut self, uid_set: &str, op: &str) -> Result<()> {
+        self.session.uid_store(uid_set, op)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "integration-tests")]
+impl ImapSession {
+    /// Integration-test fixture helper: create a mailbox.
+    pub fn test_create_mailbox(&mut self, mailbox: &str) -> Result<()> {
+        self.create(mailbox)?;
+        Ok(())
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and run `UID SEARCH`.
+    pub fn test_select_and_search(&mut self, mailbox: &str, query: &str) -> Result<HashSet<u32>> {
+        self.select(mailbox)?;
+        self.uid_search(query)
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and return all UIDs.
+    pub fn test_select_and_search_all(&mut self, mailbox: &str) -> Result<HashSet<u32>> {
+        self.test_select_and_search(mailbox, "ALL")
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and fetch flag names
+    /// for the first message matching `uid_set`.
+    pub fn test_select_and_fetch_flags(
+        &mut self,
+        mailbox: &str,
+        uid_set: &str,
+    ) -> Result<Vec<String>> {
+        self.select(mailbox)?;
+        let fetches = self.uid_fetch(uid_set, "FLAGS")?;
+        let fetch = fetches
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no FETCH response for UID set {uid_set}"))?;
+        Ok(fetch.flags().iter().map(ToString::to_string).collect())
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and fetch body bytes
+    /// and flag names for `uid` using `BODY.PEEK[]`.
+    pub fn test_select_and_fetch_body_and_flags(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        self.select(mailbox)?;
+        let fetches = self.uid_fetch(&uid.to_string(), "(UID FLAGS BODY.PEEK[])")?;
+        let fetch = fetches
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no FETCH response for UID {uid}"))?;
+        let body = fetch
+            .body()
+            .ok_or_else(|| anyhow::anyhow!("missing body for UID {uid}"))?
+            .to_vec();
+        let flags = fetch.flags().iter().map(ToString::to_string).collect();
+        Ok((body, flags))
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and fetch the
+    /// `Message-ID` header bytes for `uid`.
+    pub fn test_select_and_fetch_message_id_header(
+        &mut self,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<Vec<u8>> {
+        self.select(mailbox)?;
+        let fetches = self.uid_fetch(&uid.to_string(), "BODY.PEEK[HEADER.FIELDS (Message-ID)]")?;
+        let fetch = fetches
+            .iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no FETCH response for UID {uid}"))?;
+        Ok(fetch
+            .header()
+            .ok_or_else(|| anyhow::anyhow!("missing header for UID {uid}"))?
+            .to_vec())
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and move `uid_set` to
+    /// `dest`.
+    pub fn test_select_and_move_uids(
+        &mut self,
+        mailbox: &str,
+        uid_set: &str,
+        dest: &str,
+    ) -> Result<()> {
+        self.select(mailbox)?;
+        self.uid_move_or_fallback(uid_set, dest)
+    }
+
+    /// Integration-test fixture helper: SELECT a mailbox and run `UID STORE`.
+    pub fn test_select_and_store_flags(
+        &mut self,
+        mailbox: &str,
+        uid_set: &str,
+        op: &str,
+    ) -> Result<()> {
+        self.select(mailbox)?;
+        self.uid_store(uid_set, op)?;
         Ok(())
     }
 }
@@ -621,13 +1044,8 @@ fn parse_mailbox_response(data: &[u8]) -> imap::error::Result<imap::types::Mailb
     Ok(mailbox)
 }
 
-impl DraftMailboxSession for ImapSession {
-    fn list_mailboxes(&mut self) -> Result<Vec<MailboxListing>> {
-        self.list_all()
-            .map_err(|_| anyhow::anyhow!("Failed to enumerate mailboxes"))
-    }
-
-    fn append_draft(&mut self, folder: &str, bytes: &[u8]) -> AppendAttempt {
+impl ImapSession {
+    pub(crate) fn append_draft_bytes(&mut self, folder: &str, bytes: &[u8]) -> AppendAttempt {
         let mailbox_arg = match self.format_mailbox_arg(folder) {
             Ok(arg) => arg,
             Err(_) => return AppendAttempt::PreLiteralFailure,
@@ -642,14 +1060,14 @@ impl DraftMailboxSession for ImapSession {
         }
     }
 
-    fn select_mailbox(&mut self, folder: &str) -> Result<()> {
+    pub(crate) fn examine_draft_folder(&mut self, folder: &str) -> Result<()> {
         self.examine(folder)
             .map(|_| ())
             .map_err(|_| anyhow::anyhow!("Failed to examine the Drafts destination"))
     }
 
-    fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>> {
-        let query = format!("HEADER Message-ID {}", search::imap_quote(message_id));
+    pub(crate) fn search_message_id_uids(&mut self, message_id: &str) -> Result<Vec<u32>> {
+        let query = format!("HEADER Message-ID {}", imap_quote(message_id));
         let mut uids = self
             .uid_search(&query)
             .map_err(|_| anyhow::anyhow!("Failed to search for the saved draft identity"))?
@@ -659,7 +1077,7 @@ impl DraftMailboxSession for ImapSession {
         Ok(uids)
     }
 
-    fn fetch_message_id_header(&mut self, uid: u32) -> Result<Vec<HeaderFetch>> {
+    pub(crate) fn fetch_message_id_header_raw(&mut self, uid: u32) -> Result<Vec<HeaderFetch>> {
         let fetches = self
             .uid_fetch(&uid.to_string(), "BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]")
             .map_err(|_| anyhow::anyhow!("Failed to verify a saved draft identity"))?;
@@ -692,7 +1110,7 @@ fn name_attribute_text(attribute: &imap_proto::NameAttribute<'_>) -> String {
 }
 
 fn validate_mailbox_arg(mailbox: &str) -> imap::error::Result<()> {
-    search::validate_folder_name(mailbox)
+    validate_folder_name(mailbox)
         .map_err(|err| imap::error::Error::Io(io::Error::new(ErrorKind::InvalidInput, err)))
 }
 
@@ -711,13 +1129,6 @@ fn escape_mailbox_name(mailbox: &str) -> Result<String> {
         }
     }
     Ok(escaped)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MailboxCounts {
-    pub messages: Option<u32>,
-    pub unseen: Option<u32>,
-    pub recent: Option<u32>,
 }
 
 /// Parse untagged responses one at a time, keeping each response's raw bytes.
@@ -828,6 +1239,47 @@ fn parse_status_response(data: &[u8]) -> Result<MailboxCounts> {
         true
     })?;
     counts.ok_or_else(|| anyhow::anyhow!("Server sent no STATUS response"))
+}
+
+/// IMAP flag names are case-insensitive, but the imap crate only maps the
+/// canonical spellings to system variants; others arrive as `Flag::Custom`.
+fn has_system_flag(flags: &[Flag<'_>], wanted: Flag<'_>, name: &str) -> bool {
+    flags.iter().any(|flag| {
+        *flag == wanted || matches!(flag, Flag::Custom(custom) if custom.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Parse SORT response bytes into a Vec of UIDs (preserving server order).
+fn parse_sort_response(data: &[u8]) -> Result<Vec<u32>> {
+    let mut uids = Vec::new();
+    let mut rest = data;
+
+    while !rest.is_empty() {
+        let (remaining, response) = imap_proto::parser::parse_response(rest)
+            .map_err(|_| anyhow::anyhow!("Unexpected SORT response format"))?;
+        match response {
+            imap_proto::Response::MailboxData(imap_proto::MailboxDatum::Sort(ids)) => {
+                uids.extend(ids.into_iter().filter(|&uid| uid != 0));
+            }
+            imap_proto::Response::Done { status, .. } => match status {
+                imap_proto::Status::Ok => {}
+                imap_proto::Status::No | imap_proto::Status::Bad | imap_proto::Status::Bye => {
+                    bail!("SORT command rejected by server");
+                }
+                _ => bail!("Unexpected SORT status"),
+            },
+            imap_proto::Response::Data {
+                status: imap_proto::Status::Bye,
+                ..
+            } => {
+                bail!("Server sent BYE during SORT");
+            }
+            _ => {}
+        }
+        rest = remaining;
+    }
+
+    Ok(uids)
 }
 
 fn single_append_uid(uids: Option<&[imap_proto::UidSetMember]>) -> Result<Option<u32>, ()> {
@@ -1149,7 +1601,7 @@ mod tests {
         });
 
         assert_eq!(
-            session.append_draft("Drafts", b"body"),
+            session.append_draft_bytes("Drafts", b"body"),
             AppendAttempt::PreLiteralFailure
         );
         server.join().unwrap();
@@ -1167,7 +1619,7 @@ mod tests {
         });
 
         assert_eq!(
-            session.append_draft("Drafts", b"body"),
+            session.append_draft_bytes("Drafts", b"body"),
             AppendAttempt::Indeterminate
         );
         server.join().unwrap();
@@ -1192,7 +1644,7 @@ mod tests {
         });
 
         assert_eq!(
-            session.append_draft("Drafts \"2026\"\\saved", b"body"),
+            session.append_draft_bytes("Drafts \"2026\"\\saved", b"body"),
             AppendAttempt::Saved { uid: Some(42) }
         );
         server.join().unwrap();
@@ -1335,7 +1787,7 @@ mod tests {
         });
 
         assert_eq!(
-            session.append_draft("Drafts", b"body"),
+            session.append_draft_bytes("Drafts", b"body"),
             AppendAttempt::Saved { uid: Some(77) }
         );
         server.join().unwrap();
@@ -1350,7 +1802,7 @@ mod tests {
         });
 
         assert_eq!(
-            session.append_draft("Drafts", b"body"),
+            session.append_draft_bytes("Drafts", b"body"),
             AppendAttempt::Indeterminate
         );
         server.join().unwrap();
@@ -1372,7 +1824,7 @@ mod tests {
             assert!(session.examine(bad).is_err());
             assert!(session.create(bad).is_err());
             assert!(session.uid_mv("1", bad).is_err());
-            assert!(session.get_quota_root(bad).is_err());
+            assert!(session.quota_resources(bad).is_err());
         }
         drop(session);
         server.join().unwrap();
@@ -1525,6 +1977,191 @@ mod tests {
         assert!(session.utf8_enabled);
         let uids = session.uid_search("SUBJECT {5+}\r\ncafé").unwrap();
         assert_eq!(uids, HashSet::from([7]));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_sort_response_basic() {
+        let data = b"* SORT 5 3 1\r\nA001 OK SORT completed\r\n";
+        let uids = parse_sort_response(data).unwrap();
+        assert_eq!(uids, vec![5, 3, 1]);
+    }
+
+    #[test]
+    fn parse_sort_response_empty() {
+        let data = b"A001 OK SORT completed\r\n";
+        let uids = parse_sort_response(data).unwrap();
+        assert!(uids.is_empty());
+    }
+
+    #[test]
+    fn parse_sort_response_server_error() {
+        let data = b"A001 BAD Unknown command\r\n";
+        assert!(parse_sort_response(data).is_err());
+        let data = b"A001 NO SORT not supported\r\n";
+        assert!(parse_sort_response(data).is_err());
+    }
+
+    #[test]
+    fn parse_sort_response_ok_with_bad_substring() {
+        // "BADCHARSET" contains "BAD" but the status token is "OK"
+        let data = b"* SORT 1 2 3\r\nA001 OK [BADCHARSET] Completed\r\n";
+        let uids = parse_sort_response(data).unwrap();
+        assert_eq!(uids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn parse_sort_response_handles_case_insensitivity_and_zero_uid() {
+        let data = b"* 5 EXISTS\r\n* sort 0 42 7 0\r\nA001 OK SORT completed\r\n";
+        assert_eq!(parse_sort_response(data).unwrap(), vec![42, 7]);
+        assert!(parse_sort_response(b"* BYE closing\r\n").is_err());
+    }
+
+    #[test]
+    fn system_flags_match_case_insensitively() {
+        let flags = [Flag::Custom("\\SEEN".into()), Flag::Answered];
+        assert!(has_system_flag(&flags, Flag::Seen, "\\Seen"));
+        assert!(has_system_flag(&flags, Flag::Answered, "\\Answered"));
+        assert!(!has_system_flag(&flags, Flag::Flagged, "\\Flagged"));
+    }
+
+    fn scripted_caps_session<F>(caps: &str, handler: F) -> (ImapSession, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&mut BufReader<TcpStream>, &mut TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let caps = caps.to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            stream.write_all(b"* OK scripted IMAP server\r\n").unwrap();
+            let login = read_command(&mut reader);
+            writeln!(stream, "{} OK logged in\r", command_tag(&login)).unwrap();
+            let capability = read_command(&mut reader);
+            write!(
+                stream,
+                "* CAPABILITY {caps}\r\n{} OK capabilities\r\n",
+                command_tag(&capability)
+            )
+            .unwrap();
+
+            handler(&mut reader, &mut stream);
+        });
+        let session = connect("127.0.0.1", port, false, "user", "password").unwrap();
+        (session, server)
+    }
+
+    #[test]
+    fn try_uid_sort_propagates_transport_errors_and_classifies_rejections() {
+        let inbox = ListedMailbox::from_listed("INBOX".into()).unwrap();
+
+        let (mut session, server) = scripted_caps_session("IMAP4rev1 SORT", |reader, stream| {
+            let examine = read_command(reader);
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+            let _sort = read_command(reader);
+            // Drop socket without sending tagged response -> transport error.
+        });
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
+        assert!(mailbox.try_uid_sort("ALL").is_err());
+        server.join().unwrap();
+
+        let (mut session, server) = scripted_caps_session("IMAP4rev1 SORT", |reader, stream| {
+            let examine = read_command(reader);
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+            let sort = read_command(reader);
+            writeln!(stream, "{} NO SORT disabled\r", command_tag(&sort)).unwrap();
+        });
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
+        assert!(matches!(
+            mailbox.try_uid_sort("ALL").unwrap(),
+            SortOutcome::Rejected(_)
+        ));
+        server.join().unwrap();
+
+        let (mut session, server) = scripted_caps_session("IMAP4rev1", |reader, stream| {
+            let examine = read_command(reader);
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+        });
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
+        assert_eq!(
+            mailbox.try_uid_sort("ALL").unwrap(),
+            SortOutcome::Unsupported
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn verified_open_decodes_utf7_and_scopes_open_context() {
+        let folder = ListedMailbox::from_listed("Envoy&AOk-s".to_string()).unwrap();
+        let expected = NonZeroU32::new(42).unwrap();
+
+        let (mut session, server) = scripted_caps_session("IMAP4rev1", |reader, stream| {
+            let examine = read_command(reader);
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 99]\r\n{} OK [READ-ONLY] examined\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+            let select = read_command(reader);
+            writeln!(
+                stream,
+                "* 0 EXISTS\r\n* OK [UIDVALIDITY 99]\r\n{} OK [READ-WRITE] selected\r",
+                command_tag(&select)
+            )
+            .unwrap();
+            let examine_fail = read_command(reader);
+            writeln!(stream, "{} NO missing\r", command_tag(&examine_fail)).unwrap();
+        });
+
+        let examine_err = session
+            .examine_verified(&folder, expected)
+            .err()
+            .expect("UIDVALIDITY mismatch must fail");
+        let examine_msg = format!("{examine_err:#}");
+        assert!(examine_msg.contains("Envoyés"), "{examine_msg}");
+        assert!(!examine_msg.contains("Envoy&AOk-s"), "{examine_msg}");
+        assert!(!examine_msg.contains("Failed to examine"), "{examine_msg}");
+
+        let select_err = session
+            .select_verified(&folder, expected)
+            .err()
+            .expect("UIDVALIDITY mismatch must fail");
+        let select_msg = format!("{select_err:#}");
+        assert!(select_msg.contains("Envoyés"), "{select_msg}");
+        assert!(!select_msg.contains("Envoy&AOk-s"), "{select_msg}");
+        assert!(!select_msg.contains("Failed to select"), "{select_msg}");
+
+        let open_err = session
+            .examine_verified(&folder, expected)
+            .err()
+            .expect("NO on EXAMINE must fail");
+        let open_msg = format!("{open_err:#}");
+        assert!(
+            open_msg.contains("Failed to examine 'Envoyés'"),
+            "{open_msg}"
+        );
+
         server.join().unwrap();
     }
 }

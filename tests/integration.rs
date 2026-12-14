@@ -173,8 +173,7 @@ fn wait_for_delivery(user: &str, expected: usize) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut session = imap_connect(user);
     loop {
-        session.select("INBOX").unwrap();
-        let uids = session.uid_search("ALL").unwrap();
+        let uids = session.test_select_and_search_all("INBOX").unwrap();
         if uids.len() >= expected {
             session.logout().unwrap();
             return;
@@ -186,6 +185,10 @@ fn wait_for_delivery(user: &str, expected: usize) {
         );
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn has_flag(flags: &[String], expected: &str) -> bool {
+    flags.iter().any(|flag| flag.eq_ignore_ascii_case(expected))
 }
 
 fn slashmail_bin() -> String {
@@ -258,25 +261,18 @@ fn output_with_stdin(mut command: Command, input: &str) -> std::process::Output 
 
 fn create_drafts_folder(user: &str) {
     let mut session = imap_connect(user);
-    session.create("Drafts").unwrap();
+    session.test_create_mailbox("Drafts").unwrap();
     session.logout().unwrap();
 }
 
 fn only_message_in(session: &mut ImapSession, folder: &str) -> (u32, Vec<u8>, Vec<String>) {
-    session.select(folder).unwrap();
-    let uids = session.uid_search("ALL").unwrap();
+    let uids = session.test_select_and_search_all(folder).unwrap();
     assert_eq!(uids.len(), 1, "expected one message in {folder}");
     let uid = *uids.iter().next().unwrap();
-    let fetches = session
-        .uid_fetch(&uid.to_string(), "(UID FLAGS BODY.PEEK[])")
+    let (body, flags) = session
+        .test_select_and_fetch_body_and_flags(folder, uid)
         .unwrap();
-    assert_eq!(fetches.len(), 1);
-    let fetch = fetches.get(0).unwrap();
-    (
-        uid,
-        fetch.body().unwrap().to_vec(),
-        fetch.flags().iter().map(ToString::to_string).collect(),
-    )
+    (uid, body, flags)
 }
 
 /// Convert days since Unix epoch to (year, month, day). Simple civil calendar math.
@@ -384,9 +380,11 @@ fn cli_saves_plain_draft_with_headers_flag_and_no_delivery() {
 
     for user in [&recipient, &cc, &bcc] {
         let mut session = imap_connect(user);
-        session.select("INBOX").unwrap();
         assert!(
-            session.uid_search("ALL").unwrap().is_empty(),
+            session
+                .test_select_and_search_all("INBOX")
+                .unwrap()
+                .is_empty(),
             "APPEND must not deliver mail to {user}"
         );
         session.logout().unwrap();
@@ -433,8 +431,10 @@ fn cli_saves_html_draft_as_html_without_delivery() {
     session.logout().unwrap();
 
     let mut recipient_session = imap_connect(&recipient);
-    recipient_session.select("INBOX").unwrap();
-    assert!(recipient_session.uid_search("ALL").unwrap().is_empty());
+    assert!(recipient_session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .is_empty());
     recipient_session.logout().unwrap();
 }
 
@@ -470,17 +470,16 @@ fn cli_draft_uses_configured_html_format_and_plain_flag_overrides_it() {
     assert_eq!(parsed.ctype.mimetype, "text/html");
 
     save_draft(&["--plain"], "Plain override");
-    session.select("Drafts").unwrap();
     let second_uid = session
-        .uid_search("ALL")
+        .test_select_and_search_all("Drafts")
         .unwrap()
         .into_iter()
         .find(|uid| *uid != first_uid)
         .expect("second draft saved");
-    let fetches = session
-        .uid_fetch(&second_uid.to_string(), "(BODY.PEEK[])")
+    let (body, _) = session
+        .test_select_and_fetch_body_and_flags("Drafts", second_uid)
         .unwrap();
-    let parsed = mailparse::parse_mail(fetches.get(0).unwrap().body().unwrap()).unwrap();
+    let parsed = mailparse::parse_mail(&body).unwrap();
     assert_eq!(parsed.ctype.mimetype, "text/plain");
     session.logout().unwrap();
 }
@@ -574,9 +573,11 @@ fn cli_saves_draft_with_ordered_attachments_without_delivery() {
     owner_session.logout().unwrap();
 
     let mut recipient_session = imap_connect(&recipient);
-    recipient_session.select("INBOX").unwrap();
     assert!(
-        recipient_session.uid_search("ALL").unwrap().is_empty(),
+        recipient_session
+            .test_select_and_search_all("INBOX")
+            .unwrap()
+            .is_empty(),
         "APPEND must not deliver an attached draft"
     );
     recipient_session.logout().unwrap();
@@ -656,9 +657,11 @@ fn cli_saves_threaded_reply_without_changing_source_state_or_sending() {
     owner_session.logout().unwrap();
 
     let mut sender_session = imap_connect(&sender);
-    sender_session.select("INBOX").unwrap();
     assert!(
-        sender_session.uid_search("ALL").unwrap().is_empty(),
+        sender_session
+            .test_select_and_search_all("INBOX")
+            .unwrap()
+            .is_empty(),
         "saving a reply draft must not deliver it"
     );
     sender_session.logout().unwrap();
@@ -774,17 +777,21 @@ fn cli_saves_attached_reply_without_copying_source_attachments_or_changing_sourc
     owner_session.logout().unwrap();
 
     let mut sender_session = imap_connect(&sender);
-    sender_session.select("INBOX").unwrap();
     assert!(
-        sender_session.uid_search("ALL").unwrap().is_empty(),
+        sender_session
+            .test_select_and_search_all("INBOX")
+            .unwrap()
+            .is_empty(),
         "saving an attached reply draft must not deliver it to the sender"
     );
     sender_session.logout().unwrap();
 
     let mut cc_session = imap_connect(&cc);
-    cc_session.select("INBOX").unwrap();
     assert_eq!(
-        cc_session.uid_search("ALL").unwrap().len(),
+        cc_session
+            .test_select_and_search_all("INBOX")
+            .unwrap()
+            .len(),
         1,
         "saving an attached reply draft must not deliver another message to Cc"
     );
@@ -827,9 +834,11 @@ fn cli_rejects_invalid_local_attachments_without_creating_drafts() {
         );
 
         let mut owner_session = imap_connect(&owner);
-        owner_session.select("Drafts").unwrap();
         assert!(
-            owner_session.uid_search("ALL").unwrap().is_empty(),
+            owner_session
+                .test_select_and_search_all("Drafts")
+                .unwrap()
+                .is_empty(),
             "invalid local attachment must not create a draft"
         );
         owner_session.logout().unwrap();
@@ -1097,11 +1106,14 @@ fn search_by_seen_and_unseen() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
 
     // Clear \Seen on all messages, then set it on just the first UID.
     // Use FLAGS.SILENT to avoid FETCH responses interfering with imap crate state.
-    let mut all_uids: Vec<u32> = session.uid_search("ALL").unwrap().into_iter().collect();
+    let mut all_uids: Vec<u32> = session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .into_iter()
+        .collect();
     all_uids.sort();
     assert_eq!(all_uids.len(), 2);
     let uid_set = all_uids
@@ -1110,10 +1122,10 @@ fn search_by_seen_and_unseen() {
         .collect::<Vec<_>>()
         .join(",");
     session
-        .uid_store(&uid_set, "-FLAGS.SILENT (\\Seen)")
+        .test_select_and_store_flags("INBOX", &uid_set, "-FLAGS.SILENT (\\Seen)")
         .unwrap();
     session
-        .uid_store(&all_uids[0].to_string(), "+FLAGS.SILENT (\\Seen)")
+        .test_select_and_store_flags("INBOX", &all_uids[0].to_string(), "+FLAGS.SILENT (\\Seen)")
         .unwrap();
 
     let mut criteria = default_criteria("INBOX");
@@ -1247,7 +1259,7 @@ fn delete_moves_to_trash() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Trash").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
 
     let mut criteria = default_criteria("INBOX");
     delete::delete(&mut session, &mut criteria, "Trash", true, false).unwrap();
@@ -1271,7 +1283,7 @@ fn delete_dry_run() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Trash").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
 
     let mut criteria = default_criteria("INBOX");
     delete::delete(&mut session, &mut criteria, "Trash", true, true).unwrap();
@@ -1294,7 +1306,7 @@ fn move_to_folder() {
     wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     let mut criteria = default_criteria("INBOX");
     delete::search_and_move(&mut session, &mut criteria, "Archive", true, false).unwrap();
@@ -1322,8 +1334,7 @@ fn count_via_uid_search() {
 
     let criteria = default_criteria("INBOX");
     let query = search::build_query(&criteria).unwrap();
-    session.select("INBOX").unwrap();
-    let uids = session.uid_search(&query).unwrap();
+    let uids = session.test_select_and_search("INBOX", &query).unwrap();
 
     assert_eq!(uids.len(), 3);
 
@@ -1340,7 +1351,7 @@ fn status_command() {
     // GreenMail does not escape quotes or backslashes in LIST responses;
     // tests/scripted_cli.rs covers those names.
     let special = "Projects (2024)";
-    session.create(special).unwrap();
+    session.test_create_mailbox(special).unwrap();
 
     let names: Vec<String> = session
         .list_all()
@@ -1401,7 +1412,7 @@ fn export_multiple_folders_uid_collision() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     // Move one message to Archive
     let mut criteria = default_criteria("INBOX");
@@ -1411,8 +1422,9 @@ fn export_multiple_folders_uid_collision() {
         .find(|m| m.subject.contains("Archive export"))
         .unwrap();
     let uid_set = archive_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Archive").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Archive")
+        .unwrap();
 
     // Search all folders to get messages from both INBOX and Archive
     let mut all_criteria = default_criteria("INBOX");
@@ -1524,7 +1536,7 @@ fn resolve_folder_returns_the_listed_name() {
     wait_for_delivery(&user, 1);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     assert_eq!(
         search::resolve_folder(&mut session, "Archive").unwrap(),
@@ -1573,15 +1585,16 @@ fn mark_as_read() {
     let uid = results[0].uid;
     let uid_set = uid.to_string();
 
-    session.select("INBOX").unwrap();
-    session.uid_store(&uid_set, "+FLAGS (\\Seen)").unwrap();
+    session
+        .test_select_and_store_flags("INBOX", &uid_set, "+FLAGS (\\Seen)")
+        .unwrap();
 
     // Verify flag was set
-    let fetches = session.uid_fetch(&uid_set, "FLAGS").unwrap();
-    let fetch = fetches.iter().next().unwrap();
-    let flags = fetch.flags();
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &uid_set)
+        .unwrap();
     assert!(
-        flags.iter().any(|f| matches!(f, imap::types::Flag::Seen)),
+        has_flag(&flags, "\\Seen"),
         "Message should be marked as Seen, got: {flags:?}"
     );
 
@@ -1630,12 +1643,11 @@ fn cli_sets_and_clears_flagged_state_with_filters() {
     assert!(stdout.contains("Updated 1 message(s)."));
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
     let target_uids = session
-        .uid_search("SUBJECT \"Invoice CLI flag test\"")
+        .test_select_and_search("INBOX", "SUBJECT \"Invoice CLI flag test\"")
         .unwrap();
     let control_uids = session
-        .uid_search("SUBJECT \"Weekly CLI flag control\"")
+        .test_select_and_search("INBOX", "SUBJECT \"Weekly CLI flag control\"")
         .unwrap();
     assert_eq!(target_uids.len(), 1);
     assert_eq!(control_uids.len(), 1);
@@ -1643,20 +1655,18 @@ fn cli_sets_and_clears_flagged_state_with_filters() {
     let control_uid = *control_uids.iter().next().unwrap();
     let target_uid_set = target_uid.to_string();
     let control_uid_set = control_uid.to_string();
-    let target_fetches = session.uid_fetch(&target_uid_set, "FLAGS").unwrap();
-    let target_flags = target_fetches.iter().next().unwrap().flags();
+    let target_flags = session
+        .test_select_and_fetch_flags("INBOX", &target_uid_set)
+        .unwrap();
     assert!(
-        target_flags
-            .iter()
-            .any(|flag| matches!(flag, imap::types::Flag::Flagged)),
+        has_flag(&target_flags, "\\Flagged"),
         "target should be flagged, got: {target_flags:?}"
     );
-    let control_fetches = session.uid_fetch(&control_uid_set, "FLAGS").unwrap();
-    let control_flags = control_fetches.iter().next().unwrap().flags();
+    let control_flags = session
+        .test_select_and_fetch_flags("INBOX", &control_uid_set)
+        .unwrap();
     assert!(
-        !control_flags
-            .iter()
-            .any(|flag| matches!(flag, imap::types::Flag::Flagged)),
+        !has_flag(&control_flags, "\\Flagged"),
         "control should remain unflagged, got: {control_flags:?}"
     );
     session.logout().unwrap();
@@ -1676,13 +1686,11 @@ fn cli_sets_and_clears_flagged_state_with_filters() {
     assert!(stdout.contains("Updated 1 message(s)."));
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
-    let fetches = session.uid_fetch(&target_uid_set, "FLAGS").unwrap();
-    let flags = fetches.iter().next().unwrap().flags();
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &target_uid_set)
+        .unwrap();
     assert!(
-        !flags
-            .iter()
-            .any(|flag| matches!(flag, imap::types::Flag::Flagged)),
+        !has_flag(&flags, "\\Flagged"),
         "target should be unflagged, got: {flags:?}"
     );
     session.logout().unwrap();
@@ -1702,16 +1710,15 @@ fn mark_as_flagged() {
     let uid = results[0].uid;
     let uid_set = uid.to_string();
 
-    session.select("INBOX").unwrap();
-    session.uid_store(&uid_set, "+FLAGS (\\Flagged)").unwrap();
+    session
+        .test_select_and_store_flags("INBOX", &uid_set, "+FLAGS (\\Flagged)")
+        .unwrap();
 
-    let fetches = session.uid_fetch(&uid_set, "FLAGS").unwrap();
-    let fetch = fetches.iter().next().unwrap();
-    let flags = fetch.flags();
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &uid_set)
+        .unwrap();
     assert!(
-        flags
-            .iter()
-            .any(|f| matches!(f, imap::types::Flag::Flagged)),
+        has_flag(&flags, "\\Flagged"),
         "Message should be flagged, got: {flags:?}"
     );
 
@@ -1729,19 +1736,21 @@ fn mark_unread_removes_seen() {
     let results = search::search(&mut session, &mut criteria).unwrap();
     let uid_set = results[0].uid.to_string();
 
-    session.select("INBOX").unwrap();
-
     // First mark as read
-    session.uid_store(&uid_set, "+FLAGS (\\Seen)").unwrap();
+    session
+        .test_select_and_store_flags("INBOX", &uid_set, "+FLAGS (\\Seen)")
+        .unwrap();
 
     // Then mark as unread
-    session.uid_store(&uid_set, "-FLAGS (\\Seen)").unwrap();
+    session
+        .test_select_and_store_flags("INBOX", &uid_set, "-FLAGS (\\Seen)")
+        .unwrap();
 
-    let fetches = session.uid_fetch(&uid_set, "FLAGS").unwrap();
-    let fetch = fetches.iter().next().unwrap();
-    let flags = fetch.flags();
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &uid_set)
+        .unwrap();
     assert!(
-        !flags.iter().any(|f| matches!(f, imap::types::Flag::Seen)),
+        !has_flag(&flags, "\\Seen"),
         "Message should not have Seen flag, got: {flags:?}"
     );
 
@@ -1759,7 +1768,7 @@ fn search_all_folders_with_subject_filter() {
     wait_for_delivery(&user, 3);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     // Move "Report Q2" to Archive
     let mut criteria = default_criteria("INBOX");
@@ -1769,8 +1778,9 @@ fn search_all_folders_with_subject_filter() {
         .find(|m| m.subject.contains("Report Q2"))
         .unwrap();
     let uid_set = q2_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Archive").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Archive")
+        .unwrap();
 
     // Search all folders with subject filter — should find Report Q1 (INBOX) + Report Q2 (Archive)
     let mut all_criteria = default_criteria("INBOX");
@@ -1800,8 +1810,8 @@ fn delete_all_folders() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
-    session.create("Trash").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
 
     // Move one message to Archive
     let mut criteria = default_criteria("INBOX");
@@ -1811,8 +1821,9 @@ fn delete_all_folders() {
         .find(|m| m.subject.contains("Archive delete"))
         .unwrap();
     let uid_set = archive_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Archive").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Archive")
+        .unwrap();
 
     // Delete with all_folders — should move messages from both INBOX and Archive to Trash
     let mut all_criteria = default_criteria("INBOX");
@@ -1844,24 +1855,20 @@ fn mark_combined_flags() {
     assert_eq!(results.len(), 1);
 
     let uid_set = results[0].uid.to_string();
-    session.select("INBOX").unwrap();
-
     // Set both Seen and Flagged in a single STORE command
     session
-        .uid_store(&uid_set, "+FLAGS (\\Seen \\Flagged)")
+        .test_select_and_store_flags("INBOX", &uid_set, "+FLAGS (\\Seen \\Flagged)")
         .unwrap();
 
-    let fetches = session.uid_fetch(&uid_set, "FLAGS").unwrap();
-    let fetch = fetches.iter().next().unwrap();
-    let flags = fetch.flags();
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &uid_set)
+        .unwrap();
     assert!(
-        flags.iter().any(|f| matches!(f, imap::types::Flag::Seen)),
+        has_flag(&flags, "\\Seen"),
         "Message should have Seen flag, got: {flags:?}"
     );
     assert!(
-        flags
-            .iter()
-            .any(|f| matches!(f, imap::types::Flag::Flagged)),
+        has_flag(&flags, "\\Flagged"),
         "Message should have Flagged flag, got: {flags:?}"
     );
 
@@ -1876,7 +1883,7 @@ fn search_all_folders() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     // Move one message to Archive
     let mut criteria = default_criteria("INBOX");
@@ -1889,8 +1896,9 @@ fn search_all_folders() {
         .find(|m| m.subject.contains("To archive"))
         .unwrap();
     let uid_set = archive_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Archive").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Archive")
+        .unwrap();
 
     // Search all folders
     let mut all_criteria = default_criteria("INBOX");
@@ -1923,7 +1931,7 @@ fn search_all_folders_skips_trash() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Trash").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
 
     // Move one message to Trash
     let mut criteria = default_criteria("INBOX");
@@ -1933,8 +1941,9 @@ fn search_all_folders_skips_trash() {
         .find(|m| m.subject.contains("Trash me"))
         .unwrap();
     let uid_set = trash_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Trash").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Trash")
+        .unwrap();
 
     // Search all folders — Trash should be excluded
     let mut all_criteria = default_criteria("INBOX");
@@ -2060,7 +2069,7 @@ fn read_fetches_from_explicit_non_default_folder() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
 
     let inbox_results = search::search(&mut session, &mut default_criteria("INBOX")).unwrap();
     let archive_msg = inbox_results
@@ -2068,8 +2077,9 @@ fn read_fetches_from_explicit_non_default_folder() {
         .find(|m| m.subject.contains("Archive read fallback"))
         .unwrap();
     let uid_set = archive_msg.uid.to_string();
-    session.select("INBOX").unwrap();
-    session.uid_move_or_fallback(&uid_set, "Archive").unwrap();
+    session
+        .test_select_and_move_uids("INBOX", &uid_set, "Archive")
+        .unwrap();
 
     let mut criteria = default_criteria("Archive");
     criteria.subject = Some("Archive read fallback".to_string());
@@ -2100,13 +2110,20 @@ fn search_by_flagged() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
 
     // Flag the first message
-    let mut all_uids: Vec<u32> = session.uid_search("ALL").unwrap().into_iter().collect();
+    let mut all_uids: Vec<u32> = session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .into_iter()
+        .collect();
     all_uids.sort();
     session
-        .uid_store(&all_uids[0].to_string(), "+FLAGS.SILENT (\\Flagged)")
+        .test_select_and_store_flags(
+            "INBOX",
+            &all_uids[0].to_string(),
+            "+FLAGS.SILENT (\\Flagged)",
+        )
         .unwrap();
 
     let mut criteria = default_criteria("INBOX");
@@ -2133,12 +2150,19 @@ fn search_by_answered() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
 
-    let mut all_uids: Vec<u32> = session.uid_search("ALL").unwrap().into_iter().collect();
+    let mut all_uids: Vec<u32> = session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .into_iter()
+        .collect();
     all_uids.sort();
     session
-        .uid_store(&all_uids[0].to_string(), "+FLAGS.SILENT (\\Answered)")
+        .test_select_and_store_flags(
+            "INBOX",
+            &all_uids[0].to_string(),
+            "+FLAGS.SILENT (\\Answered)",
+        )
         .unwrap();
 
     let mut criteria = default_criteria("INBOX");
@@ -2158,12 +2182,15 @@ fn search_by_draft() {
     wait_for_delivery(&user, 2);
 
     let mut session = imap_connect(&user);
-    session.select("INBOX").unwrap();
 
-    let mut all_uids: Vec<u32> = session.uid_search("ALL").unwrap().into_iter().collect();
+    let mut all_uids: Vec<u32> = session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .into_iter()
+        .collect();
     all_uids.sort();
     session
-        .uid_store(&all_uids[0].to_string(), "+FLAGS.SILENT (\\Draft)")
+        .test_select_and_store_flags("INBOX", &all_uids[0].to_string(), "+FLAGS.SILENT (\\Draft)")
         .unwrap();
 
     let mut criteria = default_criteria("INBOX");
@@ -2456,12 +2483,11 @@ fn cli_search_json_reports_thread_ids_and_flags() {
     let mut session = imap_connect(&owner);
     let root_uid = uid_with_subject(&mut session, "Root topic");
     let follow_uid = uid_with_subject(&mut session, "Follow-up note");
-    session.select("INBOX").unwrap();
     session
-        .uid_store(&root_uid.to_string(), "+FLAGS (\\Seen \\Answered)")
+        .test_select_and_store_flags("INBOX", &root_uid.to_string(), "+FLAGS (\\Seen \\Answered)")
         .unwrap();
     session
-        .uid_store(&follow_uid.to_string(), "+FLAGS (\\Flagged)")
+        .test_select_and_store_flags("INBOX", &follow_uid.to_string(), "+FLAGS (\\Flagged)")
         .unwrap();
     session.logout().unwrap();
 
@@ -2556,13 +2582,10 @@ fn cli_read_uid_json_returns_exact_message_without_marking_seen() {
         .contains(&format!("No message with UID {missing_uid}")));
 
     let mut session = imap_connect(&owner);
-    session.select("INBOX").unwrap();
-    let fetches = session.uid_fetch(&uid.to_string(), "FLAGS").unwrap();
-    assert!(!fetches
-        .get(0)
-        .unwrap()
-        .flags()
-        .contains(&imap::types::Flag::Seen));
+    let flags = session
+        .test_select_and_fetch_flags("INBOX", &uid.to_string())
+        .unwrap();
+    assert!(!has_flag(&flags, "\\Seen"));
     session.logout().unwrap();
 }
 
@@ -2610,14 +2633,12 @@ fn cli_draft_and_reply_json_receipts_identify_the_saved_drafts() {
     assert_eq!(reply["to"], serde_json::json!(["sender@localhost"]));
 
     let mut session = imap_connect(&owner);
-    session.select("Drafts").unwrap();
     for receipt in [&draft, &reply] {
-        let uid = receipt["uid"].as_u64().unwrap();
-        let fetches = session
-            .uid_fetch(&uid.to_string(), "BODY.PEEK[HEADER.FIELDS (Message-ID)]")
+        let uid = receipt["uid"].as_u64().unwrap() as u32;
+        let header_bytes = session
+            .test_select_and_fetch_message_id_header("Drafts", uid)
             .unwrap();
-        let (headers, _) =
-            mailparse::parse_headers(fetches.get(0).unwrap().header().unwrap()).unwrap();
+        let (headers, _) = mailparse::parse_headers(&header_bytes).unwrap();
         assert_eq!(
             headers.get_first_value("Message-ID").as_deref(),
             receipt["message_id"].as_str()
@@ -2657,7 +2678,7 @@ fn cli_move_selects_by_recipient_filter_and_moves_to_dest() {
     );
     wait_for_delivery(&owner, 2);
     let mut session = imap_connect(&owner);
-    session.create("Archive").unwrap();
+    session.test_create_mailbox("Archive").unwrap();
     let dir = tempfile::tempdir().unwrap();
     let other_address = user_email(&other);
     let move_args = ["move", "--to", other_address.as_str(), "--dest", "Archive"];
@@ -2710,7 +2731,7 @@ fn cli_terminal_output_is_inert_while_json_and_export_keep_original_data() {
     )
     .into_bytes();
     let mut session = imap_connect(&owner);
-    session.create("Trash").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
     append_raw(&mut session, "INBOX", &raw);
     let dir = tempfile::tempdir().unwrap();
     let is_inert = |text: &str| {
@@ -2791,17 +2812,16 @@ fn cli_export_keeps_collision_prone_folders_distinct_and_private() {
     for folder in ["Work/Projects", "Work_Projects"] {
         // Exact spellings are unit-tested per platform in src/export.rs.
         let file = format!("{}_1.eml", export::encode_folder_name(folder));
-        session.create(folder).unwrap();
+        session.test_create_mailbox(folder).unwrap();
         let raw = format!(
             "From: a@localhost\r\nSubject: Export from {folder}\r\n\
              Date: Mon, 1 Apr 2026 10:00:00 +0000\r\n\r\nBody for {folder}\r\n"
         )
         .into_bytes();
         append_raw(&mut session, folder, &raw);
-        session.select(folder).unwrap();
         assert_eq!(
             session
-                .uid_search("ALL")
+                .test_select_and_search_all(folder)
                 .unwrap()
                 .into_iter()
                 .collect::<Vec<_>>(),

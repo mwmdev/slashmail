@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 
 use crate::connection::ImapSession;
+pub use crate::display::report_vanished;
 use crate::display::{display_messages_with_folder, sanitize_folder_name, spinner};
 use crate::search::{self, SearchCriteria};
 
@@ -29,7 +30,7 @@ pub fn search_and_move_with_account(
     if !dest_mailbox.is_selectable() {
         bail!("Destination folder '{safe_dest}' is not selectable");
     }
-    let dest = dest_mailbox.name;
+    let dest = dest_mailbox.to_listed_mailbox()?;
 
     let sp = spinner("Searching...");
     let mut messages = search::search_excluding(session, criteria, Some(&dest))?;
@@ -57,7 +58,7 @@ pub fn search_and_move_with_account(
     }
 
     // Validate every row's mailbox identity before any mutation.
-    let groups = search::group_message_uids(&messages, &criteria.folder)?;
+    let groups = search::group_message_uids(&messages, None)?;
 
     if !yes {
         let confirm = inquire::Confirm::new(&format!(
@@ -84,12 +85,16 @@ pub fn search_and_move_with_account(
                 sanitize_folder_name(folder)
             )
         };
-        search::select_verified(session, folder, *uid_validity).with_context(|| failed(total))?;
+        let mut mailbox = session
+            .select_verified(folder, *uid_validity)
+            .with_context(|| failed(total))?;
         for chunk in &search::build_uid_set(uids) {
-            let present = search::existing_uids(session, chunk).with_context(|| failed(total))?;
+            let present = mailbox
+                .existing_uids(chunk)
+                .with_context(|| failed(total))?;
             for set in &search::build_uid_set(&present) {
-                session
-                    .uid_move_or_fallback(set, &dest)
+                mailbox
+                    .move_uids(set, &dest)
                     .with_context(|| failed(total))?;
                 total += search::uid_set_len(set);
             }
@@ -100,15 +105,6 @@ pub fn search_and_move_with_account(
     println!("Moved {total} message(s) to {safe_dest}.");
     report_vanished(messages.len(), total);
     Ok(())
-}
-
-/// Report searched messages that another client removed before the action,
-/// so receipts count only messages the server still had.
-pub fn report_vanished(searched: usize, acted: usize) {
-    let vanished = searched.saturating_sub(acted);
-    if vanished > 0 {
-        println!("{vanished} message(s) no longer existed and were skipped.");
-    }
 }
 
 pub fn delete(

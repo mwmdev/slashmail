@@ -6,15 +6,9 @@ use lettre::message::{
 };
 use mailparse::{addrparse_header, MailAddr, MailHeader, MailHeaderMap, ParsedMail};
 
+use crate::connection::ImapSession;
+pub use crate::model::{AppendAttempt, BodyFormat, HeaderFetch, MailboxListing, MessageFetch};
 use crate::read::decoded_text_body;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BodyFormat {
-    #[default]
-    Plain,
-    Html,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftAttachment {
@@ -57,66 +51,6 @@ pub struct ComposedDraft {
     pub subject: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MailboxListing {
-    pub name: String,
-    pub attributes: Vec<String>,
-    /// Hierarchy delimiter from LIST (`/` or `.`); `None` for a flat
-    /// namespace.
-    pub delimiter: Option<String>,
-}
-
-impl MailboxListing {
-    /// `\Noselect` and `\NonExistent` (RFC 5258) mailboxes cannot be opened,
-    /// such as Gmail's `[Gmail]` container.
-    pub fn is_selectable(&self) -> bool {
-        !self.has_attribute("\\Noselect") && !self.has_attribute("\\NonExistent")
-    }
-
-    pub fn has_attribute(&self, expected: &str) -> bool {
-        self.attributes
-            .iter()
-            .any(|attribute| attribute.eq_ignore_ascii_case(expected))
-    }
-
-    /// Whether `other` is nested inside this mailbox (`Trash/Old` in
-    /// `Trash`).
-    pub fn contains(&self, other: &MailboxListing) -> bool {
-        self.delimiter
-            .as_deref()
-            .filter(|delimiter| !delimiter.is_empty())
-            .is_some_and(|delimiter| {
-                other
-                    .name
-                    .strip_prefix(&self.name)
-                    .is_some_and(|rest| rest.starts_with(delimiter))
-            })
-    }
-
-    /// The listed mailbox a user-supplied name refers to: an exact match
-    /// (INBOX case-insensitively), else the one listed under the name's
-    /// modified UTF-7 encoding. `Envoyés`, `Envoy&AOk-s`, `R&D` (listed as
-    /// `R&-D`), and names a server lists in raw UTF-8 all resolve.
-    pub fn find<'a>(mailboxes: &'a [MailboxListing], requested: &str) -> Option<&'a Self> {
-        mailboxes
-            .iter()
-            .find(|mailbox| crate::search::same_mailbox(&mailbox.name, requested))
-            .or_else(|| {
-                let encoded = crate::utf7::encode(requested);
-                mailboxes.iter().find(|mailbox| mailbox.name == encoded)
-            })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AppendAttempt {
-    Saved { uid: Option<u32> },
-    SavedWithInvalidUidSet,
-    PreLiteralFailure,
-    Rejected,
-    Indeterminate,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveOutcome {
     Saved { uid: u32 },
@@ -144,16 +78,27 @@ pub trait DraftMailboxSession {
     fn fetch_message_id_header(&mut self, uid: u32) -> Result<Vec<HeaderFetch>>;
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeaderFetch {
-    pub uid: Option<u32>,
-    pub header: Option<Vec<u8>>,
-}
+impl DraftMailboxSession for ImapSession {
+    fn list_mailboxes(&mut self) -> Result<Vec<MailboxListing>> {
+        self.list_all()
+            .map_err(|_| anyhow::anyhow!("Failed to enumerate mailboxes"))
+    }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MessageFetch {
-    pub uid: Option<u32>,
-    pub body: Option<Vec<u8>>,
+    fn append_draft(&mut self, folder: &str, bytes: &[u8]) -> AppendAttempt {
+        self.append_draft_bytes(folder, bytes)
+    }
+
+    fn select_mailbox(&mut self, folder: &str) -> Result<()> {
+        self.examine_draft_folder(folder)
+    }
+
+    fn search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>> {
+        self.search_message_id_uids(message_id)
+    }
+
+    fn fetch_message_id_header(&mut self, uid: u32) -> Result<Vec<HeaderFetch>> {
+        self.fetch_message_id_header_raw(uid)
+    }
 }
 
 #[derive(Debug)]

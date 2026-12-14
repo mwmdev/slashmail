@@ -5,6 +5,8 @@ pub mod delete;
 pub mod display;
 pub mod draft;
 pub mod export;
+pub mod fs;
+pub mod model;
 pub mod read;
 pub mod search;
 pub mod utf7;

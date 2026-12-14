@@ -1,11 +1,13 @@
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use crate::attachment::{create_output_file, write_created_file};
 use crate::connection::ImapSession;
-use crate::display::{sanitize_folder_name, sanitize_terminal_field, MessageRow};
+use crate::display::{report_vanished, sanitize_folder_name, sanitize_terminal_field, MessageRow};
+use crate::fs::{create_output_file, write_created_file};
+use crate::model::ListedMailbox;
 use crate::search;
 
 /// Longest file name component accepted by common filesystems.
@@ -249,22 +251,23 @@ fn safe_path(path: &Path) -> String {
 
 /// Plan every destination before touching the server or filesystem.
 fn plan_paths<'a>(
-    groups: &std::collections::BTreeMap<&'a str, (u32, Vec<u32>)>,
+    groups: &'a BTreeMap<ListedMailbox, (NonZeroU32, Vec<u32>)>,
     out_dir: &Path,
 ) -> Result<HashMap<MessageKey<'a>, PathBuf>> {
     let mut planned = HashMap::new();
     #[cfg(windows)]
     let mut folded = HashMap::new();
     for (folder, (_, uids)) in groups {
+        let folder = folder.as_str();
         for uid in uids {
             let filename = export_filename(folder, *uid)?;
             #[cfg(windows)]
-            if let Some(other) = folded.insert(filename.to_lowercase(), (*folder, *uid)) {
-                if other != (*folder, *uid) {
+            if let Some(other) = folded.insert(filename.to_lowercase(), (folder, *uid)) {
+                if other != (folder, *uid) {
                     bail!("Export destinations alias different messages");
                 }
             }
-            planned.insert((*folder, *uid), out_dir.join(filename));
+            planned.insert((folder, *uid), out_dir.join(filename));
         }
     }
     Ok(planned)
@@ -278,12 +281,17 @@ pub fn plan_export_paths(
     default_folder: &str,
     out_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let groups = search::group_message_uids(messages, default_folder)?;
+    let groups = search::group_message_uids(messages, None)?;
     let planned = plan_paths(&groups, out_dir)?;
     let mut seen = std::collections::HashSet::with_capacity(planned.len());
     let mut paths = Vec::with_capacity(planned.len());
     for msg in messages {
-        let folder = msg.folder.as_deref().unwrap_or(default_folder);
+        let folder = msg
+            .listed_folder
+            .as_ref()
+            .map(ListedMailbox::as_str)
+            .or(msg.folder.as_deref())
+            .unwrap_or(default_folder);
         if seen.insert((folder, msg.uid)) {
             if let Some(path) = planned.get(&(folder, msg.uid)) {
                 paths.push(path.clone());
@@ -300,11 +308,11 @@ pub fn plan_export_paths(
 pub fn export_messages(
     session: &mut ImapSession,
     messages: &[MessageRow],
-    default_folder: &str,
+    _default_folder: &str,
     out_dir: &Path,
     force: bool,
 ) -> Result<(usize, usize)> {
-    let groups = search::group_message_uids(messages, default_folder)?;
+    let groups = search::group_message_uids(messages, None)?;
     let planned = plan_paths(&groups, out_dir)?;
 
     std::fs::create_dir_all(out_dir)
@@ -316,24 +324,27 @@ pub fn export_messages(
     let mut conflicts = 0usize;
 
     for (folder, (uid_validity, uids)) in &groups {
-        search::examine_verified(session, folder, *uid_validity)?;
+        let mut mailbox = session.examine_verified(folder, *uid_validity)?;
+        let requested: HashSet<u32> = uids.iter().copied().collect();
 
         for chunk in &search::build_uid_set(uids) {
-            let fetches = session.uid_fetch(chunk, "BODY.PEEK[]").with_context(|| {
-                format!(
-                    "Failed to fetch messages from '{}'",
-                    sanitize_folder_name(folder)
-                )
-            })?;
+            let fetches = mailbox
+                .fetch_raw_bodies(chunk, &requested)
+                .with_context(|| {
+                    format!(
+                        "Failed to fetch messages from '{}'",
+                        sanitize_folder_name(folder)
+                    )
+                })?;
 
-            for fetch in fetches.iter() {
-                let (Some(uid), Some(body)) = (fetch.uid, fetch.body()) else {
+            for fetch in fetches {
+                let (Some(uid), Some(body)) = (fetch.uid, fetch.body) else {
                     continue;
                 };
-                let Some(path) = planned.get(&(*folder, uid)) else {
+                let Some(path) = planned.get(&(folder.as_str(), uid)) else {
                     continue;
                 };
-                match writer.write(path, (folder, uid), body, force)? {
+                match writer.write(path, (folder.as_str(), uid), &body, force)? {
                     WriteOutcome::Exported => exported += 1,
                     WriteOutcome::Skipped => skipped += 1,
                     WriteOutcome::Conflict => conflicts += 1,
@@ -342,7 +353,7 @@ pub fn export_messages(
         }
     }
 
-    crate::delete::report_vanished(planned.len(), exported + skipped + conflicts);
+    report_vanished(planned.len(), exported + skipped + conflicts);
 
     if conflicts > 0 {
         bail!(

@@ -2,6 +2,9 @@ use comfy_table::{presets::UTF8_FULL_CONDENSED, Cell, ContentArrangement, Table}
 use indicatif::{ProgressBar, ProgressStyle};
 use std::time::Duration;
 
+pub use crate::model::{MessageRow, ARRIVAL_SLACK_SECS};
+use crate::utf7::{is_invisible_character, is_unsafe_format_character};
+
 /// RAII wrapper around an indicatif spinner that always clears stderr on drop.
 pub struct SpinnerGuard {
     pb: Option<ProgressBar>,
@@ -33,53 +36,6 @@ pub fn spinner(msg: &str) -> SpinnerGuard {
     pb.set_message(msg.to_string());
     pb.enable_steady_tick(Duration::from_millis(80));
     SpinnerGuard { pb: Some(pb) }
-}
-
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct MessageRow {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    pub uid: u32,
-    pub folder: Option<String>,
-    pub from: String,
-    pub subject: String,
-    pub date: String,
-    pub timestamp: i64,
-    pub size: u32,
-    pub message_id: Option<String>,
-    pub in_reply_to: Vec<String>,
-    pub references: Vec<String>,
-    pub seen: bool,
-    pub answered: bool,
-    pub flagged: bool,
-    /// UIDVALIDITY of the mailbox the UID was searched in. Internal only:
-    /// UID actions refuse to run if the mailbox identity has changed.
-    #[serde(skip)]
-    pub uid_validity: Option<u32>,
-    /// Gmail's `X-GM-MSGID`, fetched for multi-folder results so a message
-    /// listed under several labels is shown once. Internal only.
-    #[serde(skip)]
-    pub gmail_msgid: Option<u64>,
-    /// INTERNALDATE (arrival) as Unix seconds. Internal only.
-    #[serde(skip)]
-    pub arrival: Option<i64>,
-}
-
-/// How far a Date header may run ahead of arrival before it is capped.
-pub const ARRIVAL_SLACK_SECS: i64 = 86_400;
-
-impl MessageRow {
-    /// The time messages are ordered by when slashmail sorts them: the Date
-    /// header, but never more than a day after the message arrived, so a
-    /// wrong or forged future date cannot pin a message to the top (and
-    /// date-narrowed searches stay exact on servers that filter by
-    /// arrival). An undated message sorts last.
-    pub fn sort_time(&self) -> i64 {
-        match self.arrival {
-            Some(arrival) => self.timestamp.min(arrival + ARRIVAL_SLACK_SECS),
-            None => self.timestamp,
-        }
-    }
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -114,69 +70,11 @@ pub fn sanitize_terminal_body(value: &str) -> String {
     sanitize_terminal(value, true)
 }
 
-fn is_unsafe_format_character(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-/// Characters that render as nothing. Joiners (U+200C/U+200D) and variation
-/// selectors are kept because scripts and emoji need them; tag characters are
-/// handled separately because emoji flag sequences use them.
-fn is_invisible_character(character: char) -> bool {
-    matches!(
-        character,
-        '\u{00ad}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{206a}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-    )
-}
-
 const BLACK_FLAG: char = '\u{1f3f4}';
 const CANCEL_TAG: char = '\u{e007f}';
 
 fn is_tag_character(character: char) -> bool {
     matches!(character, '\u{e0000}'..='\u{e007f}')
-}
-
-/// Characters that show as nothing or as blank space in a terminal field:
-/// whitespace, controls, the sanitizer's invisible and bidi formatting
-/// characters, every Unicode Default_Ignorable_Code_Point (joiners,
-/// variation selectors, Hangul fillers, tags, ...), and the blank Braille
-/// pattern.
-pub(crate) fn renders_blank(character: char) -> bool {
-    character.is_whitespace()
-        || character.is_control()
-        || is_invisible_character(character)
-        || is_unsafe_format_character(character)
-        || matches!(
-            character,
-            '\u{00ad}'
-                | '\u{034f}'
-                | '\u{061c}'
-                | '\u{115f}'
-                | '\u{1160}'
-                | '\u{17b4}'
-                | '\u{17b5}'
-                | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}'
-                | '\u{2800}'
-                | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}'
-                | '\u{feff}'
-                | '\u{ffa0}'
-                | '\u{fff0}'..='\u{fff8}'
-                | '\u{1bca0}'..='\u{1bca3}'
-                | '\u{1d173}'..='\u{1d17a}'
-                | '\u{e0000}'..='\u{e0fff}'
-        )
 }
 
 fn sanitize_terminal(value: &str, multiline: bool) -> String {
@@ -386,6 +284,15 @@ pub fn display_messages_with_folder(messages: &[MessageRow], show_folder: bool) 
     println!("{} message(s)", messages.len());
 }
 
+/// Report searched messages that another client removed before the action,
+/// so receipts count only messages the server still had.
+pub fn report_vanished(searched: usize, acted: usize) {
+    let vanished = searched.saturating_sub(acted);
+    if vanished > 0 {
+        println!("{vanished} message(s) no longer existed and were skipped.");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,6 +440,7 @@ mod tests {
         assert_eq!(parsed[0]["from"], from);
         assert_eq!(parsed[0]["date"], "Mon, 1 Apr 2026 10:00:00 +0200");
         assert!(parsed[0].get("uid_validity").is_none());
+        assert!(parsed[0].get("listed_folder").is_none());
     }
 
     #[test]
@@ -559,6 +467,7 @@ mod tests {
             answered: false,
             flagged: false,
             uid_validity: None,
+            listed_folder: None,
             gmail_msgid: None,
             arrival: None,
         }

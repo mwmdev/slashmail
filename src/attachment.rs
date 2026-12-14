@@ -1,9 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -13,6 +12,7 @@ use mailparse::{DispositionType, MailHeaderMap};
 use serde::Serialize;
 
 use crate::display;
+use crate::fs::{create_output_file, write_created_file};
 
 const MAX_FILENAME_BYTES: usize = 200;
 
@@ -541,48 +541,6 @@ fn created_this_run(created: &HashSet<(u64, u64)>, path: &Path) -> Result<bool> 
         let _ = (created, path);
         Ok(false)
     }
-}
-
-/// Exclusively create an output file without following symlinks. On Unix,
-/// files are created with mode `0o600` (owner read/write only). On Windows,
-/// `OpenOptions` relies on the parent output directory's inherited DACL, so on
-/// shared systems users should save into an owner-private directory. With
-/// `force`, an existing regular file or symlink entry is removed first (never
-/// followed); other entry types are refused. Without `force`, an existing entry
-/// yields `AlreadyExists` so callers choose between skipping and failing.
-pub(crate) fn create_output_file(path: &Path, force: bool) -> io::Result<File> {
-    if force {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
-                fs::remove_file(path)?;
-            }
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "destination is not a replaceable file",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    options.open(path)
-}
-
-/// Write a file returned by [`create_output_file`], removing it if the write
-/// fails so no partial output remains.
-pub(crate) fn write_created_file(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Err(error) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

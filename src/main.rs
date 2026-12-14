@@ -887,20 +887,20 @@ fn resolve_drafts_folder(
 }
 
 /// The folder `count`, `reply`, and `attachments` open: the listed name when
-/// the server lists the requested one (in either form), else the name as
-/// typed, since servers may open mailboxes they do not list or match names
-/// case-insensitively. Returns the name to send and its terminal form.
+/// the server lists the requested one (in either form), else the validated
+/// name as typed, since servers may open mailboxes they do not list or match
+/// names case-insensitively. Returns the validated mailbox and its terminal form.
 fn source_folder(
     session: &mut connection::ImapSession,
     requested: &str,
-) -> Result<(String, String)> {
-    Ok(match search::lookup_folder(session, requested)? {
+) -> Result<(slashmail::model::ValidatedMailbox, String)> {
+    Ok(match search::lookup_listed_mailbox(session, requested)? {
         Some(listed) => {
             let shown = display::sanitize_folder_name(&listed);
-            (listed, shown)
+            (listed.into_validated(), shown)
         }
         None => (
-            requested.to_string(),
+            slashmail::model::ValidatedMailbox::new(requested)?,
             display::sanitize_terminal_field(requested),
         ),
     })
@@ -913,21 +913,15 @@ fn fetch_source_message(
     uid: u32,
 ) -> Result<(String, Vec<u8>)> {
     let (folder, safe_folder) = source_folder(session, folder)?;
-    session
-        .examine(&folder)
+    let mut mailbox = session
+        .examine_source(&folder)
         .map_err(|_| anyhow::anyhow!("Failed to examine source folder '{safe_folder}'"))?;
-    let fetches = session
-        .uid_fetch(&uid.to_string(), "BODY.PEEK[]")
+    let requested = std::collections::HashSet::from([uid]);
+    let messages = mailbox
+        .fetch_raw_bodies(&uid.to_string(), &requested)
         .map_err(|_| {
             anyhow::anyhow!("Failed to fetch source message UID {uid} from '{safe_folder}'")
         })?;
-    let messages = fetches
-        .iter()
-        .map(|fetch| draft::MessageFetch {
-            uid: fetch.uid,
-            body: fetch.body().map(<[u8]>::to_vec),
-        })
-        .collect();
     Ok((safe_folder, draft::require_exact_source(messages, uid)?))
 }
 
@@ -1263,18 +1257,14 @@ fn fetch_quota_rows(
         );
     }
 
-    let response = session
-        .get_quota_root("INBOX")
-        .context("GETQUOTAROOT failed")?;
+    let resources = session.quota_resources("INBOX")?;
 
-    Ok(response
-        .quotas()
-        .iter()
-        .flat_map(|quota| quota.resources.iter())
+    Ok(resources
+        .into_iter()
         .map(|resource| QuotaRow {
             account: account.name.clone(),
-            resource: resource.name.to_string(),
-            used: resource.usage,
+            resource: resource.name,
+            used: resource.used,
             limit: resource.limit,
         })
         .collect())
@@ -1658,7 +1648,7 @@ fn cmd_mark(
 
     let store_ops = mark_store_ops(args.read, args.unread, args.set_flagged, args.clear_flagged);
     // Validate every row's mailbox identity before any mutation.
-    let groups = search::group_message_uids(&messages, &criteria.folder)?;
+    let groups = search::group_message_uids(&messages, None)?;
 
     let sp = display::spinner("Updating flags...");
 
@@ -1678,17 +1668,19 @@ fn cmd_mark(
                     display::sanitize_folder_name(folder)
                 )
             };
-            search::select_verified(session, folder, *uid_validity)
+            let mut mailbox = session
+                .select_verified(folder, *uid_validity)
                 .with_context(|| failed(total, 0))?;
             for chunk in &search::build_uid_set(uids) {
-                let present =
-                    search::existing_uids(session, chunk).with_context(|| failed(total, 0))?;
+                let present = mailbox
+                    .existing_uids(chunk)
+                    .with_context(|| failed(total, 0))?;
                 for set in &search::build_uid_set(&present) {
                     let count = search::uid_set_len(set);
                     for (applied, op) in store_ops.iter().enumerate() {
                         let partly = if applied > 0 { count } else { 0 };
-                        session
-                            .uid_store(set, op)
+                        mailbox
+                            .store_flags(set, op)
                             .with_context(|| failed(total, partly))?;
                     }
                     total += count;
@@ -1701,7 +1693,7 @@ fn cmd_mark(
     sp.finish();
 
     println!("Updated {total} message(s).");
-    delete::report_vanished(messages.len(), total);
+    display::report_vanished(messages.len(), total);
     Ok(())
 }
 
@@ -1720,7 +1712,7 @@ struct CountRow {
 /// message ID not in `seen`, which collects them. UIDs without an ID count
 /// as new.
 fn count_new_gmail_messages(
-    session: &mut connection::ImapSession,
+    mailbox: &mut connection::VerifiedReadMailbox<'_>,
     uids: &std::collections::HashSet<u32>,
     seen: &mut std::collections::HashSet<u64>,
 ) -> Result<usize> {
@@ -1728,7 +1720,7 @@ fn count_new_gmail_messages(
     let mut identified = 0;
     let mut new = 0;
     for chunk in search::build_uid_set(&sorted) {
-        for (uid, id) in session.gmail_message_ids(&chunk)? {
+        for (uid, id) in mailbox.gmail_message_ids(&chunk)? {
             if uids.contains(&uid) {
                 identified += 1;
                 new += usize::from(seen.insert(id));
@@ -1749,30 +1741,29 @@ fn count_rows_for_account(
     search::ensure_query_supported(session, &query)?;
 
     if criteria.all_folders {
-        let folder_names = search::searchable_folders(session)?;
+        let folder_names = search::searchable_mailboxes(session)?;
 
         let mut results = Vec::new();
         let mut seen_gmail_ids = std::collections::HashSet::new();
 
         for folder in &folder_names {
             let safe_folder = display::sanitize_folder_name(folder);
-            if let Err(e) = search::validate_folder_name(folder) {
-                eprintln!("Warning: skipping folder '{safe_folder}': {e}");
-                continue;
-            }
-            if let Err(e) = session.examine(folder) {
-                eprintln!(
-                    "Warning: skipping folder '{safe_folder}': {}",
-                    display::sanitize_terminal_field(&e.to_string())
-                );
-                continue;
-            }
-            match session.uid_search(&query) {
+            let mut mailbox = match session.examine_listed(folder) {
+                Ok(mailbox) => mailbox,
+                Err(e) => {
+                    eprintln!(
+                        "Warning: skipping folder '{safe_folder}': {}",
+                        display::sanitize_terminal_field(&e.to_string())
+                    );
+                    continue;
+                }
+            };
+            match mailbox.uid_search(&query) {
                 Ok(uids) => {
                     let count = uids.len();
                     if count > 0 {
-                        let new = if session.has_capability("X-GM-EXT-1") {
-                            count_new_gmail_messages(session, &uids, &mut seen_gmail_ids)
+                        let new = if mailbox.has_capability("X-GM-EXT-1") {
+                            count_new_gmail_messages(&mut mailbox, &uids, &mut seen_gmail_ids)
                                 .unwrap_or_else(|e| {
                                     eprintln!(
                                         "Warning: could not identify Gmail label duplicates in '{safe_folder}': {}",
@@ -1785,7 +1776,7 @@ fn count_rows_for_account(
                         };
                         results.push(CountRow {
                             account: account.name.clone(),
-                            folder: Some(folder.clone()),
+                            folder: Some(folder.as_str().to_string()),
                             count,
                             new,
                         });
@@ -1803,14 +1794,14 @@ fn count_rows_for_account(
         Ok(results)
     } else {
         let (folder, safe_folder) = source_folder(session, &criteria.folder)?;
-        session
-            .examine(&folder)
+        let mut mailbox = session
+            .examine_source(&folder)
             .with_context(|| format!("Failed to examine '{safe_folder}'"))?;
 
-        let uids = session.uid_search(&query).context("IMAP SEARCH failed")?;
+        let uids = mailbox.uid_search(&query).context("IMAP SEARCH failed")?;
         Ok(vec![CountRow {
             account: account.name.clone(),
-            folder: Some(folder),
+            folder: Some(folder.into_inner()),
             count: uids.len(),
             new: uids.len(),
         }])

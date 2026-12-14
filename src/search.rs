@@ -1,21 +1,20 @@
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU32;
 
-use crate::connection::ImapSession;
+use crate::connection::{ImapSession, VerifiedReadMailbox};
 use crate::display::{
     sanitize_folder_name, sanitize_terminal_field, MessageRow, ARRIVAL_SLACK_SECS,
 };
-use crate::draft::MailboxListing;
-use imap::types::Flag;
-
-pub const NON_ASCII_SEARCH_UNSUPPORTED: &str =
-    "Non-ASCII search requires server support for LITERAL+ or LITERAL-";
-pub const LONG_LITERAL_UNSUPPORTED: &str =
-    "Non-ASCII search terms over 4096 bytes require server support for LITERAL+";
-
-/// Largest non-synchronizing literal a LITERAL- server accepts (RFC 7888 §5).
-const LITERAL_MINUS_MAX: usize = 4096;
+pub use crate::model::{
+    imap_quote, same_mailbox, validate_folder_name, LONG_LITERAL_UNSUPPORTED,
+    NON_ASCII_SEARCH_UNSUPPORTED,
+};
+use crate::model::{
+    sanitize_imap_text as sanitize, validate_query_literals, FetchedHeader, ListedMailbox,
+    MailboxListing, SortOutcome,
+};
 
 pub struct SearchCriteria {
     pub folder: String,
@@ -44,18 +43,6 @@ pub struct SearchCriteria {
     pub client_order: bool,
 }
 
-/// Strip CRLF and control chars to prevent IMAP command injection.
-fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
-}
-
-/// Escape a string for use inside IMAP quoted strings (RFC 9051 §4.3).
-pub fn imap_quote(s: &str) -> String {
-    let clean = sanitize(s);
-    let escaped = clean.replace('\\', "\\\\").replace('"', "\\\"");
-    format!("\"{escaped}\"")
-}
-
 /// Serialize a user search term. ASCII terms become quoted strings; other
 /// terms become UTF-8 non-synchronizing literals (RFC 7888), whose length
 /// is the byte count of the sanitized text.
@@ -73,39 +60,11 @@ fn quote_search_term(value: &str) -> String {
 /// most 4096 bytes with LITERAL-. Without either the search fails here
 /// rather than silently matching nothing.
 pub fn ensure_query_supported(session: &ImapSession, query: &str) -> Result<()> {
-    if query.is_ascii() || session.has_capability("LITERAL+") {
-        return Ok(());
-    }
-    if !session.has_capability("LITERAL-") {
-        bail!(NON_ASCII_SEARCH_UNSUPPORTED);
-    }
-    if literal_lengths(query).any(|length| length > LITERAL_MINUS_MAX) {
-        bail!(LONG_LITERAL_UNSUPPORTED);
-    }
-    Ok(())
-}
-
-/// Byte lengths of the `{N+}` literals in a built query. Terms are stripped
-/// of control characters, so every CRLF ends a literal prefix; text after
-/// the last CRLF is literal data or a quoted term, never a prefix.
-fn literal_lengths(query: &str) -> impl Iterator<Item = usize> + '_ {
-    let prefixes = query.rsplit_once("\r\n").map_or("", |(before, _)| before);
-    prefixes.split("\r\n").filter_map(|before| {
-        let (_, digits) = before.strip_suffix("+}")?.rsplit_once('{')?;
-        digits.parse().ok()
-    })
-}
-
-/// Mailbox names are sent to the server unchanged; reject names that cannot
-/// be sent safely instead of silently altering them.
-pub fn validate_folder_name(folder: &str) -> Result<()> {
-    if folder.is_empty() {
-        bail!("Folder name must not be empty");
-    }
-    if folder.chars().any(char::is_control) {
-        bail!("Folder name must not contain control characters");
-    }
-    Ok(())
+    validate_query_literals(
+        session.has_capability("LITERAL+"),
+        session.has_capability("LITERAL-"),
+        query,
+    )
 }
 
 const MONTH_ABBRS: [&str; 12] = [
@@ -344,70 +303,19 @@ fn parse_size(s: &str) -> Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("Size '{s}' is too large"))
 }
 
-/// Parse SORT response bytes into a Vec of UIDs (preserving server order).
-fn parse_sort_response(data: &[u8]) -> Result<Vec<u32>> {
-    let mut uids = Vec::new();
-    let mut rest = data;
-
-    while !rest.is_empty() {
-        let (remaining, response) = imap_proto::parser::parse_response(rest)
-            .map_err(|_| anyhow::anyhow!("Unexpected SORT response format"))?;
-        match response {
-            imap_proto::Response::MailboxData(imap_proto::MailboxDatum::Sort(ids)) => {
-                uids.extend(ids.into_iter().filter(|&uid| uid != 0));
-            }
-            imap_proto::Response::Done { status, .. } => match status {
-                imap_proto::Status::Ok => {}
-                imap_proto::Status::No | imap_proto::Status::Bad | imap_proto::Status::Bye => {
-                    bail!("SORT command rejected by server");
-                }
-                _ => bail!("Unexpected SORT status"),
-            },
-            imap_proto::Response::Data {
-                status: imap_proto::Status::Bye,
-                ..
-            } => {
-                bail!("Server sent BYE during SORT");
-            }
-            _ => {}
-        }
-        rest = remaining;
-    }
-
-    Ok(uids)
-}
-
 /// Try UID SORT (REVERSE DATE), returns Ok(Some(ordered_uids)) if server supports SORT,
 /// Ok(None) if SORT is unsupported/rejected/unparseable, or Err on transport failure.
-fn try_uid_sort(session: &mut ImapSession, query: &str) -> Result<Option<Vec<u32>>> {
-    if !session.has_capability("SORT") {
-        return Ok(None);
-    }
-
-    let cmd = format!("UID SORT (REVERSE DATE) UTF-8 {query}");
-    match session.run_command_and_read_response(&cmd) {
-        Ok(data) => match parse_sort_response(&data) {
-            Ok(uids) => Ok(Some(uids)),
-            Err(e) => {
-                eprintln!(
-                    "SORT failed, falling back to SEARCH: {}",
-                    sanitize_terminal_field(&e.to_string())
-                );
-                Ok(None)
-            }
-        },
-        Err(
-            e @ (imap::error::Error::No(_)
-            | imap::error::Error::Bad(_)
-            | imap::error::Error::Parse(_)),
-        ) => {
+fn try_uid_sort(mailbox: &mut VerifiedReadMailbox<'_>, query: &str) -> Result<Option<Vec<u32>>> {
+    match mailbox.try_uid_sort(query)? {
+        SortOutcome::Sorted(uids) => Ok(Some(uids)),
+        SortOutcome::Unsupported => Ok(None),
+        SortOutcome::Rejected(reason) => {
             eprintln!(
                 "SORT failed, falling back to SEARCH: {}",
-                sanitize_terminal_field(&e.to_string())
+                sanitize_terminal_field(&reason)
             );
             Ok(None)
         }
-        Err(e) => Err(e).context("IMAP SORT failed"),
     }
 }
 
@@ -485,14 +393,13 @@ pub fn build_uid_set(uids: &[u32]) -> Vec<String> {
 /// overall newest.
 fn fetch_messages(
     session: &mut ImapSession,
-    folder: &str,
+    folder: &ListedMailbox,
     queries: &[String],
     merged: bool,
     server_sort: bool,
     limit: Option<usize>,
 ) -> Result<Vec<MessageRow>> {
-    validate_folder_name(folder)?;
-    let opened = session.examine(folder).with_context(|| {
+    let mut mailbox = session.examine_listed(folder).with_context(|| {
         format!(
             "Failed to examine folder '{}'",
             sanitize_folder_name(folder)
@@ -500,13 +407,13 @@ fn fetch_messages(
     })?;
     let rows = RowFetch {
         folder,
-        uid_validity: opened.uid_validity,
+        uid_validity: mailbox.opened().uid_validity,
     };
 
     let mut messages = if queries.len() == 1 {
         let query = &queries[0];
         let sorted = if server_sort {
-            try_uid_sort(session, query)?
+            try_uid_sort(&mut mailbox, query)?
         } else {
             None
         };
@@ -525,14 +432,14 @@ fn fetch_messages(
                             let needed = n - collected.len();
                             let end = (offset + needed).min(unique_uids.len());
                             let batch = &unique_uids[offset..end];
-                            let mut by_uid = rows.fetch(session, batch)?;
+                            let mut by_uid = rows.fetch(&mut mailbox, batch)?;
                             collected.extend(batch.iter().filter_map(|uid| by_uid.remove(uid)));
                             offset = end;
                         }
                         collected
                     }
                     None => {
-                        let mut by_uid = rows.fetch(session, &unique_uids)?;
+                        let mut by_uid = rows.fetch(&mut mailbox, &unique_uids)?;
                         unique_uids
                             .iter()
                             .filter_map(|uid| by_uid.remove(uid))
@@ -540,17 +447,18 @@ fn fetch_messages(
                     }
                 }
             }
-            None => newest_by_date(session, query, limit, &rows)?,
+            None => newest_by_date(&mut mailbox, query, limit, &rows)?,
         }
     } else if limit == Some(0) {
         Vec::new()
     } else {
         let mut matched = HashSet::new();
         for query in queries {
-            matched.extend(session.uid_search(query).context("IMAP SEARCH failed")?);
+            matched.extend(mailbox.uid_search(query).context("IMAP SEARCH failed")?);
         }
         let uids: Vec<u32> = matched.into_iter().collect();
-        let mut messages: Vec<MessageRow> = rows.fetch(session, &uids)?.into_values().collect();
+        let mut messages: Vec<MessageRow> =
+            rows.fetch(&mut mailbox, &uids)?.into_values().collect();
         messages
             .sort_unstable_by_key(|message| std::cmp::Reverse((message.sort_time(), message.uid)));
         if let Some(n) = limit {
@@ -561,12 +469,12 @@ fn fetch_messages(
 
     // Gmail lists a message in every label folder; multi-folder results
     // carry its message ID so `search_excluding` can keep one row.
-    if merged && !messages.is_empty() && session.has_capability("X-GM-EXT-1") {
+    if merged && !messages.is_empty() && mailbox.has_capability("X-GM-EXT-1") {
         let uids: Vec<u32> = messages.iter().map(|message| message.uid).collect();
         let mut ids = HashMap::new();
         for chunk in &build_uid_set(&uids) {
             ids.extend(
-                session
+                mailbox
                     .gmail_message_ids(chunk)
                     .context("IMAP FETCH X-GM-MSGID failed")?,
             );
@@ -596,7 +504,7 @@ const DAY_SECS: i64 = 86_400;
 /// [`ARRIVAL_SLACK_SECS`] after arriving. Once `limit` rows sort at or after
 /// `d` + 1 day + that slack, they are the newest.
 fn newest_by_date(
-    session: &mut ImapSession,
+    mailbox: &mut VerifiedReadMailbox<'_>,
     query: &str,
     limit: Option<usize>,
     rows: &RowFetch,
@@ -604,7 +512,7 @@ fn newest_by_date(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
-    let uids: Vec<u32> = session
+    let uids: Vec<u32> = mailbox
         .uid_search(query)
         .context("IMAP SEARCH failed")?
         .into_iter()
@@ -616,7 +524,7 @@ fn newest_by_date(
         for days in RECENT_WINDOW_DAYS {
             let day_start = (now - days * DAY_SECS).div_euclid(DAY_SECS) * DAY_SECS;
             let (year, month, day) = epoch_to_date(day_start);
-            let window = session
+            let window = mailbox
                 .uid_search(&format!(
                     "{query} SINCE {}",
                     format_imap_date(day, month, year)?
@@ -630,7 +538,7 @@ fn newest_by_date(
                 .copied()
                 .filter(|uid| !fetched.contains_key(uid))
                 .collect();
-            fetched.extend(rows.fetch(session, &missing)?);
+            fetched.extend(rows.fetch(mailbox, &missing)?);
             let mut newest: Vec<(i64, u32)> = window
                 .iter()
                 .filter_map(|uid| fetched.get(uid).map(|row| (row.sort_time(), *uid)))
@@ -652,7 +560,7 @@ fn newest_by_date(
         .into_iter()
         .filter(|uid| !fetched.contains_key(uid))
         .collect();
-    fetched.extend(rows.fetch(session, &missing)?);
+    fetched.extend(rows.fetch(mailbox, &missing)?);
     let mut messages: Vec<MessageRow> = fetched.into_values().collect();
     messages.sort_unstable_by_key(|message| std::cmp::Reverse((message.sort_time(), message.uid)));
     if let Some(n) = limit {
@@ -663,51 +571,39 @@ fn newest_by_date(
 
 /// Builds header rows for UIDs of the selected mailbox.
 struct RowFetch<'a> {
-    folder: &'a str,
+    folder: &'a ListedMailbox,
     uid_validity: Option<u32>,
 }
 
 impl RowFetch<'_> {
-    /// Rows for `uids`, keyed by UID. Servers may interleave unsolicited
-    /// FETCH responses (flag changes made by other clients): only requested
-    /// UIDs with header data become rows.
-    fn fetch(&self, session: &mut ImapSession, uids: &[u32]) -> Result<HashMap<u32, MessageRow>> {
+    /// Rows for `uids`, keyed by UID. Unsolicited FETCH responses (flag
+    /// changes made by other clients) are dropped at the connection boundary:
+    /// only requested UIDs with header data become rows.
+    fn fetch(
+        &self,
+        mailbox: &mut VerifiedReadMailbox<'_>,
+        uids: &[u32],
+    ) -> Result<HashMap<u32, MessageRow>> {
         let requested: HashSet<u32> = uids.iter().copied().collect();
         let mut by_uid = HashMap::new();
         for chunk in &build_uid_set(uids) {
-            let mut warned_invalid_uid = false;
-            let fetches = session
-                .uid_fetch(
-                    chunk,
-                    "(UID FLAGS RFC822.SIZE INTERNALDATE BODY.PEEK[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)])",
-                )
-                .context("IMAP FETCH failed")?;
-
-            for fetch in fetches.iter() {
-                let uid = match fetch.uid {
-                    Some(u) if u > 0 => u,
-                    _ => {
-                        if !warned_invalid_uid {
-                            eprintln!(
-                                "Warning: skipping fetched message(s) with missing/invalid UID in '{}'",
-                                sanitize_folder_name(self.folder)
-                            );
-                            warned_invalid_uid = true;
-                        }
-                        continue;
-                    }
-                };
-                if !requested.contains(&uid) || fetch.header().is_none() {
-                    continue;
-                }
-                by_uid.insert(uid, self.row(uid, fetch));
+            let (headers, had_invalid_uid) = mailbox.fetch_message_headers(chunk, &requested)?;
+            if had_invalid_uid {
+                eprintln!(
+                    "Warning: skipping fetched message(s) with missing/invalid UID in '{}'",
+                    sanitize_folder_name(self.folder)
+                );
+            }
+            for header in headers {
+                let uid = header.uid;
+                by_uid.insert(uid, self.row(&header));
             }
         }
         Ok(by_uid)
     }
 
-    fn row(&self, uid: u32, fetch: &imap::types::Fetch<'_>) -> MessageRow {
-        let header_bytes = fetch.header().unwrap_or(b"");
+    fn row(&self, fetch: &FetchedHeader) -> MessageRow {
+        let header_bytes = fetch.header_bytes.as_slice();
         let mut subject: Option<String> = None;
         let mut from: Option<String> = None;
         let mut date: Option<String> = None;
@@ -770,37 +666,28 @@ impl RowFetch<'_> {
         let in_reply_to = in_reply_to.unwrap_or_default();
         let references = references.unwrap_or_default();
 
-        let flags = fetch.flags();
-        let has_flag = |wanted, name| has_system_flag(flags, wanted, name);
         let timestamp = mailparse::dateparse(&date).unwrap_or(0);
         MessageRow {
             account: None,
-            uid,
-            folder: Some(self.folder.to_string()),
+            uid: fetch.uid,
+            folder: Some(self.folder.as_str().to_string()),
             from,
             subject,
             date,
             timestamp,
-            size: fetch.size.unwrap_or(0),
+            size: fetch.size,
             message_id,
             in_reply_to,
             references,
-            seen: has_flag(Flag::Seen, "\\Seen"),
-            answered: has_flag(Flag::Answered, "\\Answered"),
-            flagged: has_flag(Flag::Flagged, "\\Flagged"),
+            seen: fetch.seen,
+            answered: fetch.answered,
+            flagged: fetch.flagged,
             uid_validity: self.uid_validity,
+            listed_folder: Some(self.folder.clone()),
             gmail_msgid: None,
-            arrival: fetch.internal_date().map(|date| date.timestamp()),
+            arrival: fetch.arrival,
         }
     }
-}
-
-/// IMAP flag names are case-insensitive, but the imap crate only maps the
-/// canonical spellings to system variants; others arrive as `Flag::Custom`.
-fn has_system_flag(flags: &[Flag<'_>], wanted: Flag<'_>, name: &str) -> bool {
-    flags.iter().any(|flag| {
-        *flag == wanted || matches!(flag, Flag::Custom(custom) if custom.eq_ignore_ascii_case(name))
-    })
 }
 
 /// Extract every angle-bracketed message ID from a Message-ID, In-Reply-To,
@@ -918,16 +805,42 @@ fn searchable(folders: &[MailboxListing], proton_bridge: bool) -> Vec<String> {
     selected
 }
 
-/// Whether two mailbox names refer to the same mailbox: exact comparison,
-/// except INBOX, which IMAP defines as case-insensitive.
-pub fn same_mailbox(a: &str, b: &str) -> bool {
-    a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
+fn listed_searchable_mailboxes(
+    folders: &[MailboxListing],
+    proton_bridge: bool,
+) -> Vec<ListedMailbox> {
+    let mut mailboxes = Vec::new();
+    for name in searchable(folders, proton_bridge) {
+        match ListedMailbox::from_listed(name.clone()) {
+            Ok(mailbox) => mailboxes.push(mailbox),
+            Err(e) => {
+                eprintln!(
+                    "Warning: skipping folder '{}': {e}",
+                    sanitize_folder_name(&name)
+                );
+            }
+        }
+    }
+    mailboxes
+}
+
+/// List every server-listed mailbox included in `--all-folders` operations.
+/// Invalid folder names (such as a server returning an empty selectable root)
+/// are skipped with a warning so remaining mailboxes still succeed.
+pub fn searchable_mailboxes(session: &mut ImapSession) -> Result<Vec<ListedMailbox>> {
+    let folders = session.list_all().context("Failed to list folders")?;
+    Ok(listed_searchable_mailboxes(
+        &folders,
+        session.is_proton_bridge(),
+    ))
 }
 
 /// List every mailbox name included in `--all-folders` operations.
 pub fn searchable_folders(session: &mut ImapSession) -> Result<Vec<String>> {
-    let folders = session.list_all().context("Failed to list folders")?;
-    Ok(searchable(&folders, session.is_proton_bridge()))
+    Ok(searchable_mailboxes(session)?
+        .into_iter()
+        .map(ListedMailbox::into_inner)
+        .collect())
 }
 
 /// Search per `criteria`. A single source folder is first resolved to the
@@ -953,7 +866,7 @@ pub fn search_excluding(
     if criteria.all_folders {
         // INBOX first: of a Gmail message's label copies the first one found
         // is kept, and the INBOX copy is the natural one to show and act on.
-        let mut folder_names = searchable_folders(session)?;
+        let mut folder_names = searchable_mailboxes(session)?;
         folder_names.sort_by_key(|name| !same_mailbox(name, "INBOX"));
 
         // Every folder is cut to `limit` in sort-time order, the same key as
@@ -983,16 +896,17 @@ pub fn search_excluding(
         }
         Ok(all_messages)
     } else {
-        criteria.folder = resolve_folder(session, &criteria.folder)?;
-        if exclude.is_some_and(|excluded| same_mailbox(&criteria.folder, excluded)) {
+        let listed = resolve_listed_mailbox(session, &criteria.folder)?;
+        criteria.folder = listed.as_str().to_string();
+        if exclude.is_some_and(|excluded| same_mailbox(&listed, excluded)) {
             bail!(
                 "Source and destination folder are the same ('{}')",
-                sanitize_folder_name(&criteria.folder)
+                sanitize_folder_name(&listed)
             );
         }
         fetch_messages(
             session,
-            &criteria.folder,
+            &listed,
             &queries,
             false,
             !criteria.client_order,
@@ -1052,17 +966,33 @@ pub fn lookup_mailbox(
     Ok(MailboxListing::find(&folders, requested).cloned())
 }
 
+/// The server's listed [`ListedMailbox`] for a user-supplied folder, or `None`
+/// if it is not listed.
+pub fn lookup_listed_mailbox(
+    session: &mut ImapSession,
+    requested: &str,
+) -> Result<Option<ListedMailbox>> {
+    lookup_mailbox(session, requested)?
+        .map(|mailbox| mailbox.to_listed_mailbox())
+        .transpose()
+}
+
+/// Like [`lookup_listed_mailbox`], but a folder that is not listed is an error.
+pub fn resolve_listed_mailbox(session: &mut ImapSession, requested: &str) -> Result<ListedMailbox> {
+    lookup_listed_mailbox(session, requested)?.ok_or_else(|| missing_folder(requested))
+}
+
 /// The server's listed name for a user-supplied folder, or `None` if it is
 /// not listed. Accepts the listed name itself or its decoded form
 /// ([`MailboxListing::find`]). The LIST pattern is the constant `*` so user
 /// input never acts as a wildcard pattern.
 pub fn lookup_folder(session: &mut ImapSession, requested: &str) -> Result<Option<String>> {
-    Ok(lookup_mailbox(session, requested)?.map(|mailbox| mailbox.name))
+    Ok(lookup_listed_mailbox(session, requested)?.map(ListedMailbox::into_inner))
 }
 
 /// Like [`lookup_folder`], but a folder that is not listed is an error.
 pub fn resolve_folder(session: &mut ImapSession, requested: &str) -> Result<String> {
-    lookup_folder(session, requested)?.ok_or_else(|| missing_folder(requested))
+    resolve_listed_mailbox(session, requested).map(ListedMailbox::into_inner)
 }
 
 /// The error for a user-supplied folder that is not listed. The name is
@@ -1074,90 +1004,47 @@ pub fn missing_folder(requested: &str) -> anyhow::Error {
     )
 }
 
-/// Group searched rows by source mailbox with the UIDVALIDITY captured at
-/// search time. Every row of a group must carry the same nonzero identity.
-pub fn group_message_uids<'a>(
-    messages: &'a [MessageRow],
-    default_folder: &'a str,
-) -> Result<BTreeMap<&'a str, (u32, Vec<u32>)>> {
-    let mut groups: BTreeMap<&'a str, (u32, Vec<u32>)> = BTreeMap::new();
+/// Group searched rows by their proven server-listed mailbox with the
+/// `NonZeroU32` UIDVALIDITY captured at search time. Every row of a group must
+/// carry a proven [`ListedMailbox`] (either captured during search or supplied
+/// via `default_folder`) and the same nonzero UIDVALIDITY.
+pub fn group_message_uids(
+    messages: &[MessageRow],
+    default_folder: Option<&ListedMailbox>,
+) -> Result<BTreeMap<ListedMailbox, (NonZeroU32, Vec<u32>)>> {
+    let mut groups: BTreeMap<ListedMailbox, (NonZeroU32, Vec<u32>)> = BTreeMap::new();
     for message in messages {
-        let folder = message.folder.as_deref().unwrap_or(default_folder);
-        let uid_validity = match message.uid_validity {
-            Some(value) if value != 0 => value,
-            _ => bail!(
+        let folder = match message.listed_folder.as_ref().or(default_folder) {
+            Some(listed) => listed.clone(),
+            None => {
+                let label = message
+                    .folder
+                    .as_deref()
+                    .map(sanitize_folder_name)
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                bail!("Missing server-listed mailbox identity for searched mailbox '{label}'");
+            }
+        };
+        let uid_validity = match message.uid_validity.and_then(NonZeroU32::new) {
+            Some(value) => value,
+            None => bail!(
                 "Missing UIDVALIDITY for searched mailbox '{}'",
-                sanitize_folder_name(folder)
+                sanitize_folder_name(&folder)
             ),
         };
+        let folder_label = folder.as_str().to_string();
         let (expected, uids) = groups
             .entry(folder)
             .or_insert_with(|| (uid_validity, Vec::new()));
         if *expected != uid_validity {
             bail!(
                 "Searched messages from '{}' have inconsistent UIDVALIDITY",
-                sanitize_folder_name(folder)
+                sanitize_folder_name(&folder_label)
             );
         }
         uids.push(message.uid);
     }
     Ok(groups)
-}
-
-/// SELECT `folder` read-write and require the UIDVALIDITY recorded when it
-/// was searched, so UID mutations never act on a different mailbox incarnation.
-pub fn select_verified(
-    session: &mut ImapSession,
-    folder: &str,
-    expected_uid_validity: u32,
-) -> Result<()> {
-    open_verified(session, folder, expected_uid_validity, true)
-}
-
-/// EXAMINE `folder` read-only with the same UIDVALIDITY check, for body
-/// fetches that must not change mailbox state.
-pub fn examine_verified(
-    session: &mut ImapSession,
-    folder: &str,
-    expected_uid_validity: u32,
-) -> Result<()> {
-    open_verified(session, folder, expected_uid_validity, false)
-}
-
-fn open_verified(
-    session: &mut ImapSession,
-    folder: &str,
-    expected_uid_validity: u32,
-    writable: bool,
-) -> Result<()> {
-    validate_folder_name(folder)?;
-    let safe_folder = sanitize_folder_name(folder);
-    let opened = if writable {
-        session.select(folder)
-    } else {
-        session.examine(folder)
-    };
-    let opened = opened.with_context(|| {
-        let verb = if writable { "select" } else { "examine" };
-        format!("Failed to {verb} '{safe_folder}'")
-    })?;
-    if opened.uid_validity != Some(expected_uid_validity) {
-        bail!("Mailbox UIDVALIDITY changed; search again before acting ('{safe_folder}')");
-    }
-    Ok(())
-}
-
-/// The UIDs of `uid_set` that still exist in the selected mailbox. UID
-/// commands silently ignore missing UIDs, so actions run on and report only
-/// these.
-pub fn existing_uids(session: &mut ImapSession, uid_set: &str) -> Result<Vec<u32>> {
-    let mut uids: Vec<u32> = session
-        .uid_search(&format!("UID {uid_set}"))
-        .context("IMAP SEARCH failed")?
-        .into_iter()
-        .collect();
-    uids.sort_unstable();
-    Ok(uids)
 }
 
 #[cfg(test)]
@@ -1172,7 +1059,10 @@ mod tests {
             quote_search_term("Zoë {9999+}"),
             quote_search_term("é {5000+}")
         );
-        assert_eq!(literal_lengths(&query).collect::<Vec<_>>(), [12, 10]);
+        assert_eq!(
+            crate::model::literal_lengths(&query).collect::<Vec<_>>(),
+            [12, 10]
+        );
     }
 
     #[test]
@@ -1418,36 +1308,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_sort_response_basic() {
-        let data = b"* SORT 5 3 1\r\nA001 OK SORT completed\r\n";
-        let uids = parse_sort_response(data).unwrap();
-        assert_eq!(uids, vec![5, 3, 1]);
-    }
-
-    #[test]
-    fn parse_sort_response_empty() {
-        let data = b"A001 OK SORT completed\r\n";
-        let uids = parse_sort_response(data).unwrap();
-        assert!(uids.is_empty());
-    }
-
-    #[test]
-    fn parse_sort_response_server_error() {
-        let data = b"A001 BAD Unknown command\r\n";
-        assert!(parse_sort_response(data).is_err());
-        let data = b"A001 NO SORT not supported\r\n";
-        assert!(parse_sort_response(data).is_err());
-    }
-
-    #[test]
-    fn parse_sort_response_ok_with_bad_substring() {
-        // "BADCHARSET" contains "BAD" but the status token is "OK"
-        let data = b"* SORT 1 2 3\r\nA001 OK [BADCHARSET] Completed\r\n";
-        let uids = parse_sort_response(data).unwrap();
-        assert_eq!(uids, vec![1, 2, 3]);
-    }
-
-    #[test]
     fn build_uid_set_empty() {
         assert!(build_uid_set(&[]).is_empty());
     }
@@ -1590,6 +1450,8 @@ mod tests {
     }
 
     fn searched_row(folder: Option<&str>, uid: u32, uid_validity: Option<u32>) -> MessageRow {
+        let listed_folder =
+            folder.map(|name| ListedMailbox::from_listed(name.to_string()).unwrap());
         MessageRow {
             account: None,
             uid,
@@ -1606,6 +1468,7 @@ mod tests {
             answered: false,
             flagged: false,
             uid_validity,
+            listed_folder,
             gmail_msgid: None,
             arrival: None,
         }
@@ -1613,20 +1476,21 @@ mod tests {
 
     #[test]
     fn grouping_binds_uids_to_their_searched_mailbox_identity() {
-        assert!(group_message_uids(&[], "INBOX").unwrap().is_empty());
+        let inbox = ListedMailbox::from_listed("INBOX".to_string()).unwrap();
+        assert!(group_message_uids(&[], Some(&inbox)).unwrap().is_empty());
 
         let rows = [
             searched_row(None, 3, Some(10)),
             searched_row(Some("Archive"), 3, Some(20)),
             searched_row(None, 5, Some(10)),
         ];
-        let groups = group_message_uids(&rows, "INBOX").unwrap();
-        assert_eq!(groups["INBOX"], (10, vec![3, 5]));
-        assert_eq!(groups["Archive"], (20, vec![3]));
+        let groups = group_message_uids(&rows, Some(&inbox)).unwrap();
+        assert_eq!(groups["INBOX"], (NonZeroU32::new(10).unwrap(), vec![3, 5]));
+        assert_eq!(groups["Archive"], (NonZeroU32::new(20).unwrap(), vec![3]));
 
         for identity in [None, Some(0)] {
             let rows = [searched_row(None, 1, identity)];
-            let error = group_message_uids(&rows, "INBOX").unwrap_err();
+            let error = group_message_uids(&rows, Some(&inbox)).unwrap_err();
             assert!(error
                 .to_string()
                 .contains("Missing UIDVALIDITY for searched mailbox"));
@@ -1636,15 +1500,46 @@ mod tests {
             searched_row(None, 1, Some(10)),
             searched_row(None, 2, Some(11)),
         ];
-        assert!(group_message_uids(&inconsistent, "INBOX").is_err());
+        assert!(group_message_uids(&inconsistent, Some(&inbox)).is_err());
+
+        // Rows without a proven ListedMailbox cannot forge one via public `folder`.
+        let mut forged = searched_row(None, 9, Some(10));
+        forged.folder = Some("Unlisted".to_string());
+        let err = group_message_uids(&[forged], None).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Missing server-listed mailbox identity"));
+
+        // Mutating the public `folder` field does not override the proven `listed_folder`.
+        let mut mutated = searched_row(Some("Archive"), 12, Some(20));
+        mutated.folder = Some("Tampered".to_string());
+        let groups = group_message_uids(&[mutated], None).unwrap();
+        assert!(groups.contains_key("Archive"));
+        assert!(!groups.contains_key("Tampered"));
     }
 
     #[test]
-    fn system_flags_match_case_insensitively() {
-        let flags = [Flag::Custom("\\SEEN".into()), Flag::Answered];
-        assert!(has_system_flag(&flags, Flag::Seen, "\\Seen"));
-        assert!(has_system_flag(&flags, Flag::Answered, "\\Answered"));
-        assert!(!has_system_flag(&flags, Flag::Flagged, "\\Flagged"));
+    fn listed_searchable_mailboxes_skips_empty_selectable_entries() {
+        let folders = vec![
+            MailboxListing {
+                name: String::new(),
+                attributes: vec![],
+                delimiter: Some("/".to_string()),
+            },
+            MailboxListing {
+                name: "INBOX".to_string(),
+                attributes: vec![],
+                delimiter: Some("/".to_string()),
+            },
+            MailboxListing {
+                name: "Archive".to_string(),
+                attributes: vec![],
+                delimiter: Some("/".to_string()),
+            },
+        ];
+        let listed = listed_searchable_mailboxes(&folders, false);
+        let names: Vec<&str> = listed.iter().map(ListedMailbox::as_str).collect();
+        assert_eq!(names, vec!["INBOX", "Archive"]);
     }
 
     #[test]
@@ -1821,13 +1716,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_sort_response_handles_case_insensitivity_and_zero_uid() {
-        let data = b"* 5 EXISTS\r\n* sort 0 42 7 0\r\nA001 OK SORT completed\r\n";
-        assert_eq!(parse_sort_response(data).unwrap(), vec![42, 7]);
-        assert!(parse_sort_response(b"* BYE closing\r\n").is_err());
-    }
-
-    #[test]
     fn searchable_deduplicates_and_excludes_proton_labels_without_parent() {
         let listing = |name: &str, attributes: &[&str], delimiter: Option<&str>| MailboxListing {
             name: name.into(),
@@ -1881,28 +1769,6 @@ mod tests {
         });
         let session = crate::connection::connect("127.0.0.1", port, false, "u", "p").unwrap();
         (session, handle)
-    }
-
-    #[test]
-    fn try_uid_sort_propagates_transport_errors_and_falls_back_on_rejection() {
-        use std::io::{BufRead, Write};
-
-        let (mut session, server) = scripted_search_session("IMAP4rev1 SORT", |reader, _stream| {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            // Drop socket without sending tagged response -> transport error.
-        });
-        assert!(try_uid_sort(&mut session, "ALL").is_err());
-        server.join().unwrap();
-
-        let (mut session, server) = scripted_search_session("IMAP4rev1 SORT", |reader, stream| {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let tag = line.split_whitespace().next().unwrap();
-            writeln!(stream, "{tag} NO SORT disabled\r").unwrap();
-        });
-        assert_eq!(try_uid_sort(&mut session, "ALL").unwrap(), None);
-        server.join().unwrap();
     }
 
     #[test]
@@ -1990,16 +1856,27 @@ mod tests {
             let tag = line.split_whitespace().next().unwrap().to_string();
             write!(
                 stream,
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            write!(
+                stream,
                 "* 1 FETCH (UID 5 FLAGS (\\Seen))\r\n{tag} OK fetch\r\n"
             )
             .unwrap();
         });
 
+        let inbox = ListedMailbox::from_listed("INBOX".into()).unwrap();
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
         let rf = RowFetch {
-            folder: "INBOX",
+            folder: &inbox,
             uid_validity: Some(1),
         };
-        let map = rf.fetch(&mut session, &[5]).unwrap();
+        let map = rf.fetch(&mut mailbox, &[5]).unwrap();
         assert!(map.is_empty(), "flags-only FETCH must not create blank row");
         server.join().unwrap();
     }

@@ -72,7 +72,7 @@ fn decode_run(run: &[u8], decoded: &mut String) -> Option<()> {
     if text
         .chars()
         .any(|character| is_printable_ascii(character) || character.is_control())
-        || text.chars().all(crate::display::renders_blank)
+        || text.chars().all(renders_blank)
     {
         return None;
     }
@@ -129,6 +129,64 @@ pub fn display(name: &str) -> Cow<'_, str> {
         Some(decoded) => Cow::Owned(decoded),
         None => Cow::Borrowed(name),
     }
+}
+
+pub(crate) fn is_unsafe_format_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Characters that render as nothing. Joiners (U+200C/U+200D) and variation
+/// selectors are kept because scripts and emoji need them; tag characters are
+/// handled separately because emoji flag sequences use them.
+pub(crate) fn is_invisible_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{00ad}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{206a}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
+}
+
+/// Characters that show as nothing or as blank space in a terminal field:
+/// whitespace, controls, the sanitizer's invisible and bidi formatting
+/// characters, every Unicode Default_Ignorable_Code_Point (joiners,
+/// variation selectors, Hangul fillers, tags, ...), and the blank Braille
+/// pattern.
+pub(crate) fn renders_blank(character: char) -> bool {
+    character.is_whitespace()
+        || character.is_control()
+        || is_invisible_character(character)
+        || is_unsafe_format_character(character)
+        || matches!(
+            character,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fff8}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 #[cfg(test)]

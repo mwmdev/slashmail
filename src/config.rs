@@ -12,7 +12,7 @@ pub struct Config {
     pub user: Option<String>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
-    pub draft_format: Option<crate::draft::BodyFormat>,
+    pub draft_format: Option<crate::model::BodyFormat>,
     pub trash_folder: Option<String>,
     pub default_folder: Option<String>,
     pub default_account: Option<String>,
@@ -31,7 +31,7 @@ pub struct AccountConfig {
     pub pass_env: Option<String>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
-    pub draft_format: Option<crate::draft::BodyFormat>,
+    pub draft_format: Option<crate::model::BodyFormat>,
     pub trash_folder: Option<String>,
     pub default_folder: Option<String>,
 }
@@ -46,7 +46,7 @@ pub struct ResolvedAccount {
     pub pass_env: Option<String>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
-    pub draft_format: crate::draft::BodyFormat,
+    pub draft_format: crate::model::BodyFormat,
     pub trash_folder: String,
     pub default_folder: String,
 }
@@ -493,7 +493,7 @@ mod tests {
 
     #[test]
     fn named_account_draft_format_overrides_top_level() {
-        use crate::draft::BodyFormat::{Html, Plain};
+        use crate::model::BodyFormat::{Html, Plain};
         let toml = r#"
             draft_format = "html"
 
@@ -524,7 +524,7 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        assert_eq!(account.draft_format, crate::draft::BodyFormat::Plain);
+        assert_eq!(account.draft_format, crate::model::BodyFormat::Plain);
         assert!(toml::from_str::<Config>("draft_format = \"htm\"").is_err());
     }
 
@@ -619,7 +619,7 @@ mod tests {
                 pass_env: None,
                 sender: None,
                 drafts_folder: None,
-                draft_format: crate::draft::BodyFormat::Plain,
+                draft_format: crate::model::BodyFormat::Plain,
                 trash_folder: "Trash".into(),
                 default_folder: "INBOX".into(),
             }

@@ -2,7 +2,7 @@ use crate::attachment;
 use anyhow::{anyhow, Context, Result};
 use mailparse::{DispositionType, MailHeaderMap};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MAX_RFC822_DEPTH: usize = 8;
 
@@ -34,8 +34,10 @@ pub fn read_messages(
     let mut bodies = MessageBodyMap::new();
     for msg in messages {
         let folder = msg
-            .folder
-            .clone()
+            .listed_folder
+            .as_ref()
+            .map(|listed| listed.as_str().to_string())
+            .or_else(|| msg.folder.clone())
             .unwrap_or_else(|| default_folder.to_string());
         if let Some(body) = fetched.get(&(folder.clone(), msg.uid)) {
             bodies.insert((msg.account.clone(), folder, msg.uid), body.clone());
@@ -49,31 +51,30 @@ pub fn read_messages(
 pub fn fetch_message_bodies(
     session: &mut ImapSession,
     messages: &[MessageRow],
-    default_folder: &str,
+    _default_folder: &str,
 ) -> Result<HashMap<(String, u32), Vec<u8>>> {
     // Validate every row's mailbox identity before fetching any body.
-    let groups = search::group_message_uids(messages, default_folder)?;
+    let groups = search::group_message_uids(messages, None)?;
 
     let mut uid_bodies: HashMap<(String, u32), Vec<u8>> = HashMap::new();
 
     for (folder, (uid_validity, uids)) in &groups {
-        search::examine_verified(session, folder, *uid_validity)?;
+        let mut mailbox = session.examine_verified(folder, *uid_validity)?;
+        let requested: HashSet<u32> = uids.iter().copied().collect();
 
         for chunk in &search::build_uid_set(uids) {
-            let fetches = session.uid_fetch(chunk, "BODY.PEEK[]").with_context(|| {
-                format!(
-                    "Failed to fetch messages from '{}'",
-                    sanitize_folder_name(folder)
-                )
-            })?;
+            let fetches = mailbox
+                .fetch_raw_bodies(chunk, &requested)
+                .with_context(|| {
+                    format!(
+                        "Failed to fetch messages from '{}'",
+                        sanitize_folder_name(folder)
+                    )
+                })?;
 
-            for fetch in fetches.iter() {
-                let uid = match fetch.uid {
-                    Some(u) => u,
-                    None => continue,
-                };
-                if let Some(body) = fetch.body() {
-                    uid_bodies.insert((folder.to_string(), uid), body.to_vec());
+            for fetch in fetches {
+                if let (Some(uid), Some(body)) = (fetch.uid, fetch.body) {
+                    uid_bodies.insert((folder.as_str().to_string(), uid), body);
                 }
             }
         }
@@ -182,12 +183,17 @@ pub fn message_key(
     msg: &MessageRow,
     default_folders: &DefaultFolderMap,
 ) -> (Option<String>, String, u32) {
-    let folder = msg.folder.clone().unwrap_or_else(|| {
-        default_folders
-            .get(&msg.account)
-            .cloned()
-            .unwrap_or_else(|| "INBOX".to_string())
-    });
+    let folder = msg
+        .listed_folder
+        .as_ref()
+        .map(|listed| listed.as_str().to_string())
+        .or_else(|| msg.folder.clone())
+        .unwrap_or_else(|| {
+            default_folders
+                .get(&msg.account)
+                .cloned()
+                .unwrap_or_else(|| "INBOX".to_string())
+        });
     (msg.account.clone(), folder, msg.uid)
 }
 
@@ -642,6 +648,7 @@ mod tests {
             answered: false,
             flagged: false,
             uid_validity: None,
+            listed_folder: None,
             gmail_msgid: None,
             arrival: None,
         }
@@ -665,6 +672,26 @@ mod tests {
         defaults.insert(Some("work".to_string()), "Sent".to_string());
         let msg = row(Some("Archive"));
 
+        assert_eq!(
+            message_key(&msg, &defaults),
+            (Some("work".to_string()), "Archive".to_string(), 42)
+        );
+    }
+
+    #[test]
+    fn message_key_prefers_listed_folder_over_public_folder() {
+        let mut defaults = DefaultFolderMap::new();
+        defaults.insert(Some("work".to_string()), "Sent".to_string());
+        let mut msg = row(Some("Tampered"));
+        msg.listed_folder =
+            Some(crate::model::ListedMailbox::from_listed("Archive".to_string()).unwrap());
+
+        assert_eq!(
+            message_key(&msg, &defaults),
+            (Some("work".to_string()), "Archive".to_string(), 42)
+        );
+
+        msg.folder = None;
         assert_eq!(
             message_key(&msg, &defaults),
             (Some("work".to_string()), "Archive".to_string(), 42)
