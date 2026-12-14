@@ -395,6 +395,7 @@ fn fetch_messages(
     session: &mut ImapSession,
     folder: &ListedMailbox,
     queries: &[String],
+    allowed_uids: Option<&HashSet<u32>>,
     merged: bool,
     server_sort: bool,
     limit: Option<usize>,
@@ -421,8 +422,11 @@ fn fetch_messages(
             // Server SORT order is kept; backfill if vanished messages drop rows below limit.
             Some(uids) => {
                 let mut seen = HashSet::with_capacity(uids.len());
-                let unique_uids: Vec<u32> =
-                    uids.into_iter().filter(|uid| seen.insert(*uid)).collect();
+                let unique_uids: Vec<u32> = uids
+                    .into_iter()
+                    .filter(|uid| allowed_uids.is_none_or(|allowed| allowed.contains(uid)))
+                    .filter(|uid| seen.insert(*uid))
+                    .collect();
                 match limit {
                     Some(0) => Vec::new(),
                     Some(n) => {
@@ -447,14 +451,20 @@ fn fetch_messages(
                     }
                 }
             }
-            None => newest_by_date(&mut mailbox, query, limit, &rows)?,
+            None => newest_by_date(&mut mailbox, query, allowed_uids, limit, &rows)?,
         }
     } else if limit == Some(0) {
         Vec::new()
     } else {
         let mut matched = HashSet::new();
         for query in queries {
-            matched.extend(mailbox.uid_search(query).context("IMAP SEARCH failed")?);
+            matched.extend(
+                mailbox
+                    .uid_search(query)
+                    .context("IMAP SEARCH failed")?
+                    .into_iter()
+                    .filter(|uid| allowed_uids.is_none_or(|allowed| allowed.contains(uid))),
+            );
         }
         let uids: Vec<u32> = matched.into_iter().collect();
         let mut messages: Vec<MessageRow> =
@@ -506,6 +516,7 @@ const DAY_SECS: i64 = 86_400;
 fn newest_by_date(
     mailbox: &mut VerifiedReadMailbox<'_>,
     query: &str,
+    allowed_uids: Option<&HashSet<u32>>,
     limit: Option<usize>,
     rows: &RowFetch,
 ) -> Result<Vec<MessageRow>> {
@@ -516,6 +527,7 @@ fn newest_by_date(
         .uid_search(query)
         .context("IMAP SEARCH failed")?
         .into_iter()
+        .filter(|uid| allowed_uids.is_none_or(|allowed| allowed.contains(uid)))
         .collect();
     let mut fetched = HashMap::new();
 
@@ -524,12 +536,15 @@ fn newest_by_date(
         for days in RECENT_WINDOW_DAYS {
             let day_start = (now - days * DAY_SECS).div_euclid(DAY_SECS) * DAY_SECS;
             let (year, month, day) = epoch_to_date(day_start);
-            let window = mailbox
+            let window: HashSet<u32> = mailbox
                 .uid_search(&format!(
                     "{query} SINCE {}",
                     format_imap_date(day, month, year)?
                 ))
-                .context("IMAP SEARCH failed")?;
+                .context("IMAP SEARCH failed")?
+                .into_iter()
+                .filter(|uid| allowed_uids.is_none_or(|allowed| allowed.contains(uid)))
+                .collect();
             if window.len() < n {
                 continue;
             }
@@ -862,6 +877,8 @@ pub fn search_excluding(
     for query in &queries {
         ensure_query_supported(session, query)?;
     }
+    let allowed_uids: Option<HashSet<u32>> =
+        (!criteria.uids.is_empty()).then(|| criteria.uids.iter().copied().collect());
 
     if criteria.all_folders {
         // INBOX first: of a Gmail message's label copies the first one found
@@ -878,7 +895,15 @@ pub fn search_excluding(
             if exclude.is_some_and(|excluded| same_mailbox(folder, excluded)) {
                 continue;
             }
-            match fetch_messages(session, folder, &queries, true, false, criteria.limit) {
+            match fetch_messages(
+                session,
+                folder,
+                &queries,
+                allowed_uids.as_ref(),
+                true,
+                false,
+                criteria.limit,
+            ) {
                 Ok(msgs) => all_messages.extend(msgs),
                 Err(e) => {
                     eprintln!(
@@ -908,6 +933,7 @@ pub fn search_excluding(
             session,
             &listed,
             &queries,
+            allowed_uids.as_ref(),
             false,
             !criteria.client_order,
             criteria.limit,
@@ -1878,6 +1904,233 @@ mod tests {
         };
         let map = rf.fetch(&mut mailbox, &[5]).unwrap();
         assert!(map.is_empty(), "flags-only FETCH must not create blank row");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_uid_search_ignores_unrequested_uids_from_sort_and_search() {
+        use std::io::{BufRead, Write};
+
+        let hdr5 = b"From: Target <t@example.com>\r\nSubject: Target\r\nDate: Mon, 1 Apr 2026 10:00:00 +0000\r\n\r\n";
+
+        // 1. UID SORT path (with limit = Some(1), like `read --uid 5`):
+        // server returns extra UID 99 ahead of requested UID 5.
+        let (mut session, server) = scripted_search_session(
+            "IMAP4rev1 SORT",
+            move |reader, stream| {
+                let mut read_cmd = || {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let tag = line.split_whitespace().next().unwrap().to_string();
+                    (tag, line)
+                };
+                let (tag, _) = read_cmd();
+                write!(stream, "* LIST () \"/\" INBOX\r\n{tag} OK list\r\n").unwrap();
+                let (tag, _) = read_cmd();
+                write!(
+                    stream,
+                    "* 2 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-ONLY] examine\r\n"
+                )
+                .unwrap();
+                let (tag, cmd) = read_cmd();
+                assert!(cmd.contains("UID SORT"), "{cmd}");
+                write!(stream, "* SORT 99 5\r\n{tag} OK sort\r\n").unwrap();
+                let (tag, cmd) = read_cmd();
+                assert!(
+                    cmd.contains("UID FETCH 5 "),
+                    "must not fetch unrequested UID 99: {cmd}"
+                );
+                write!(
+                stream,
+                "* 1 FETCH (UID 5 FLAGS () RFC822.SIZE 100 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                hdr5.len()
+            )
+            .unwrap();
+                stream.write_all(hdr5).unwrap();
+                write!(stream, ")\r\n{tag} OK fetch\r\n").unwrap();
+            },
+        );
+        let mut criteria = SearchCriteria {
+            folder: "INBOX".to_string(),
+            uids: vec![5],
+            limit: Some(1),
+            ..default_test_criteria()
+        };
+        let rows = search(&mut session, &mut criteria).unwrap();
+        assert_eq!(rows.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![5]);
+        server.join().unwrap();
+
+        // 2. UID SEARCH path (no SORT capability): server returns extra UID 99 alongside 5.
+        let (mut session, server) = scripted_search_session("IMAP4rev1", move |reader, stream| {
+            let mut read_cmd = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let tag = line.split_whitespace().next().unwrap().to_string();
+                (tag, line)
+            };
+            let (tag, _) = read_cmd();
+            write!(stream, "* LIST () \"/\" INBOX\r\n{tag} OK list\r\n").unwrap();
+            let (tag, _) = read_cmd();
+            write!(
+                stream,
+                "* 2 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("UID SEARCH"), "{cmd}");
+            write!(stream, "* SEARCH 99 5\r\n{tag} OK search\r\n").unwrap();
+            let (tag, cmd) = read_cmd();
+            assert!(
+                cmd.contains("UID FETCH 5 "),
+                "must not fetch unrequested UID 99: {cmd}"
+            );
+            write!(
+                stream,
+                "* 1 FETCH (UID 5 FLAGS () RFC822.SIZE 100 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                hdr5.len()
+            )
+            .unwrap();
+            stream.write_all(hdr5).unwrap();
+            write!(stream, ")\r\n{tag} OK fetch\r\n").unwrap();
+        });
+        let mut criteria = SearchCriteria {
+            folder: "INBOX".to_string(),
+            uids: vec![5],
+            ..default_test_criteria()
+        };
+        let rows = search(&mut session, &mut criteria).unwrap();
+        assert_eq!(rows.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![5]);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_uid_since_window_and_multichunk_search_ignore_unrequested_uids() {
+        use std::io::{BufRead, Write};
+
+        // 1. UID SEARCH ... SINCE narrowing path (uids.len() > NARROW_ABOVE with limit = Some(1)):
+        // initial UID SEARCH returns >500 matching UIDs plus extra 999999; the 7-day SINCE window
+        // returns extra 999999 alongside requested UID 5 with a fresh Date so it early-returns.
+        let (year, month, day) = epoch_to_date(now_epoch_secs());
+        let today = format_imap_date(day, month, year)
+            .unwrap()
+            .replace('-', " ");
+        let fresh_hdr = format!(
+            "From: Recent <r@example.com>\r\nSubject: Recent\r\nDate: {today} 12:00:00 +0000\r\n\r\n"
+        )
+        .into_bytes();
+        let all_requested: Vec<u32> = (1..=(NARROW_ABOVE as u32 + 2)).collect();
+        let initial_reply = format!(
+            "* SEARCH 999999 {}\r\n",
+            all_requested
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+
+        let fresh_hdr_clone = fresh_hdr.clone();
+        let (mut session, server) = scripted_search_session("IMAP4rev1", move |reader, stream| {
+            let mut read_cmd = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let tag = line.split_whitespace().next().unwrap().to_string();
+                (tag, line)
+            };
+            let (tag, _) = read_cmd();
+            write!(stream, "* LIST () \"/\" INBOX\r\n{tag} OK list\r\n").unwrap();
+            let (tag, _) = read_cmd();
+            write!(
+                stream,
+                "* 600 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains("UID SEARCH UID "), "{cmd}");
+            write!(stream, "{initial_reply}{tag} OK search\r\n").unwrap();
+
+            let (tag, cmd) = read_cmd();
+            assert!(cmd.contains(" SINCE "), "expected SINCE narrowing: {cmd}");
+            write!(stream, "* SEARCH 999999 5\r\n{tag} OK since\r\n").unwrap();
+
+            let (tag, cmd) = read_cmd();
+            assert!(
+                cmd.contains("UID FETCH 5 "),
+                "SINCE window must not fetch unrequested UID 999999: {cmd}"
+            );
+            write!(
+                stream,
+                "* 1 FETCH (UID 5 FLAGS () RFC822.SIZE 100 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                fresh_hdr_clone.len()
+            )
+            .unwrap();
+            stream.write_all(&fresh_hdr_clone).unwrap();
+            write!(stream, ")\r\n{tag} OK fetch\r\n").unwrap();
+        });
+        let mut criteria = SearchCriteria {
+            folder: "INBOX".to_string(),
+            uids: all_requested,
+            limit: Some(1),
+            ..default_test_criteria()
+        };
+        let rows = search(&mut session, &mut criteria).unwrap();
+        assert_eq!(rows.iter().map(|r| r.uid).collect::<Vec<_>>(), vec![5]);
+        server.join().unwrap();
+
+        // 2. Multi-chunk UID SEARCH path (queries.len() > 1):
+        // non-contiguous even UIDs split across 2 queries; server injects odd unrequested UIDs.
+        let even_uids: Vec<u32> = (1..=1000).map(|i| i * 2).collect();
+        let mut multi_criteria = SearchCriteria {
+            folder: "INBOX".to_string(),
+            uids: even_uids,
+            ..default_test_criteria()
+        };
+        assert_eq!(build_queries(&multi_criteria).unwrap().len(), 2);
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1", move |reader, stream| {
+            let mut read_cmd = || {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let tag = line.split_whitespace().next().unwrap().to_string();
+                (tag, line)
+            };
+            let (tag, _) = read_cmd();
+            write!(stream, "* LIST () \"/\" INBOX\r\n{tag} OK list\r\n").unwrap();
+            let (tag, _) = read_cmd();
+            write!(
+                stream,
+                "* 2000 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+
+            let (tag, cmd1) = read_cmd();
+            assert!(cmd1.contains("UID SEARCH UID "), "{cmd1}");
+            write!(stream, "* SEARCH 999999 2\r\n{tag} OK search1\r\n").unwrap();
+
+            let (tag, cmd2) = read_cmd();
+            assert!(cmd2.contains("UID SEARCH UID "), "{cmd2}");
+            write!(stream, "* SEARCH 999997 4\r\n{tag} OK search2\r\n").unwrap();
+
+            let (tag, cmd) = read_cmd();
+            assert!(
+                cmd.contains("UID FETCH 2,4 "),
+                "multi-chunk search must not fetch unrequested odd UIDs: {cmd}"
+            );
+            for uid in [2_u32, 4_u32] {
+                write!(
+                    stream,
+                    "* {uid} FETCH (UID {uid} FLAGS () RFC822.SIZE 100 BODY[HEADER.FIELDS (Subject From Date Message-ID In-Reply-To References)] {{{}}}\r\n",
+                    fresh_hdr.len()
+                )
+                .unwrap();
+                stream.write_all(&fresh_hdr).unwrap();
+                write!(stream, ")\r\n").unwrap();
+            }
+            write!(stream, "{tag} OK fetch\r\n").unwrap();
+        });
+        let rows = search(&mut session, &mut multi_criteria).unwrap();
+        let mut got: Vec<u32> = rows.iter().map(|r| r.uid).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![2, 4]);
         server.join().unwrap();
     }
 }

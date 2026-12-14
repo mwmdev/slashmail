@@ -738,13 +738,20 @@ impl VerifiedReadMailbox<'_> {
 impl VerifiedWriteMailbox<'_> {
     /// The UIDs of `uid_set` that still exist in the selected mailbox. UID
     /// commands silently ignore missing UIDs, so actions run on and report
-    /// only these.
+    /// only these. Server responses are intersected with `uid_set` so a
+    /// non-compliant server returning extra UIDs cannot widen mutations.
     pub fn existing_uids(&mut self, uid_set: &str) -> Result<Vec<u32>> {
+        let ranges = parse_uid_set_ranges(uid_set)?;
         let mut uids: Vec<u32> = self
             .session
             .uid_search(&format!("UID {uid_set}"))
             .context("IMAP SEARCH failed")?
             .into_iter()
+            .filter(|&uid| {
+                ranges
+                    .iter()
+                    .any(|&(start, end)| (start..=end).contains(&uid))
+            })
             .collect();
         uids.sort_unstable();
         Ok(uids)
@@ -763,6 +770,43 @@ impl VerifiedWriteMailbox<'_> {
         self.session.uid_store(uid_set, op)?;
         Ok(())
     }
+}
+
+/// Parse an RFC 3501 `nz-number` (`digit-nz *DIGIT`): non-empty ASCII digits
+/// with no leading `'0'` or `'+'`.
+fn parse_nz_uid(token: &str) -> Option<u32> {
+    let bytes = token.as_bytes();
+    if bytes.is_empty()
+        || !(b'1'..=b'9').contains(&bytes[0])
+        || !bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    token.parse::<u32>().ok()
+}
+
+/// Parse an explicit numeric IMAP UID set (`1,3:5,9`) into inclusive ranges,
+/// rejecting empty, zero, wildcard (`*`), leading `+`/`0`, or malformed entries.
+fn parse_uid_set_ranges(uid_set: &str) -> Result<Vec<(u32, u32)>> {
+    if uid_set.is_empty() {
+        bail!("Invalid UID set: must not be empty");
+    }
+    let mut ranges = Vec::new();
+    for part in uid_set.split(',') {
+        let range = if let Some((left, right)) = part.split_once(':') {
+            let start =
+                parse_nz_uid(left).ok_or_else(|| anyhow::anyhow!("Invalid UID set range"))?;
+            let end =
+                parse_nz_uid(right).ok_or_else(|| anyhow::anyhow!("Invalid UID set range"))?;
+            (start.min(end), start.max(end))
+        } else {
+            let uid =
+                parse_nz_uid(part).ok_or_else(|| anyhow::anyhow!("Invalid UID in UID set"))?;
+            (uid, uid)
+        };
+        ranges.push(range);
+    }
+    Ok(ranges)
 }
 
 #[cfg(feature = "integration-tests")]
@@ -2161,6 +2205,65 @@ mod tests {
             open_msg.contains("Failed to examine 'Envoyés'"),
             "{open_msg}"
         );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn existing_uids_filters_unrequested_server_uids_and_rejects_invalid_sets() {
+        let inbox = ListedMailbox::from_listed("INBOX".to_string()).unwrap();
+        let expected = NonZeroU32::new(7).unwrap();
+
+        let (mut session, server) = scripted_caps_session("IMAP4rev1", |reader, stream| {
+            let select = read_command(reader);
+            writeln!(
+                stream,
+                "* 10 EXISTS\r\n* OK [UIDVALIDITY 7]\r\n{} OK [READ-WRITE] selected\r",
+                command_tag(&select)
+            )
+            .unwrap();
+
+            let search1 = read_command(reader);
+            assert!(search1.contains("UID SEARCH UID 5"), "{search1}");
+            writeln!(
+                stream,
+                "* SEARCH 99 5 100\r\n{} OK search\r",
+                command_tag(&search1)
+            )
+            .unwrap();
+
+            let search2 = read_command(reader);
+            assert!(search2.contains("UID SEARCH UID 10:12,20"), "{search2}");
+            writeln!(
+                stream,
+                "* SEARCH 9 10 12 13 20 21\r\n{} OK search\r",
+                command_tag(&search2)
+            )
+            .unwrap();
+        });
+
+        let mut mailbox = session.select_verified(&inbox, expected).unwrap();
+
+        // Run before the live server reads `search1`: any unintended wire write
+        // would desynchronize `search1` and fail the server assertion too.
+        for invalid in [
+            "", "0", "1:*", "*", "5,", "5:0", "abc", "+5", "+1:+5", "05", "1:05",
+        ] {
+            assert!(
+                parse_uid_set_ranges(invalid).is_err(),
+                "expected parse_uid_set_ranges to reject {invalid:?}"
+            );
+            let err = mailbox.existing_uids(invalid).expect_err(&format!(
+                "expected invalid UID set to be rejected: {invalid:?}"
+            ));
+            assert!(
+                err.to_string().contains("Invalid UID"),
+                "unexpected error for {invalid:?}: {err:#}"
+            );
+        }
+
+        assert_eq!(mailbox.existing_uids("5").unwrap(), vec![5]);
+        assert_eq!(mailbox.existing_uids("10:12,20").unwrap(), vec![10, 12, 20]);
 
         server.join().unwrap();
     }
