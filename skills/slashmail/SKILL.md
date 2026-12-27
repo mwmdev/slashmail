@@ -46,8 +46,10 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `--larger SIZE` | Minimum size (e.g., `1M`, `500K`) |
 | `--smaller SIZE` | Maximum size (e.g., `1M`, `500K`) |
 | `--flagged` / `--unflagged` | Filter by starred status |
-| `--answered` | Only replied-to messages |
+| `--answered` / `--unanswered` | Filter by replied-to status |
 | `--draft` | Only draft messages |
+| `--message-id ID` | Exact `Message-ID` header match (bare or `<angle-bracketed>`) |
+| `--thread ID` | Messages matching `ID` in `Message-ID`, `In-Reply-To`, or `References` |
 
 `search`, `read` (defaults `-n` to `1`), `delete`, `move`, `export`, and `mark` also accept `-n, --limit N` to cap results (`count` does not accept `-n`/`--limit`). Date formats: `YYYY-MM-DD` or relative (`7d`, `2w`, `3m`, `1y`). All filters combine with AND logic.
 
@@ -144,7 +146,7 @@ With `--json`, `draft` and `reply` print one object with `account` (the account 
 
 - Once `search --json` has identified a message, use `read --folder FOLDER --uid UID` (single UID) to inspect it, and repeatable `--uid UID` with explicit `--folder FOLDER` on `delete`, `move`, `mark`, or `export` to act on exact messages rather than re-filtering by sender, subject, or date. On `delete`, `move`, `mark`, and `export`, duplicate `--uid` values are deduplicated, `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, `--all-accounts` remains unsupported, and any missing UID in the selected folder aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`). `read --uid` remains single-UID and rejects `--all-folders`, `--limit`, and `--all-accounts`.
 - `read --json` returns an array of objects with optional `account` (present when a named account is used), non-null `folder`, `uid`, `message_id` (or `null`), `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/`subject`, `timestamp`, `seen`/`answered`/`flagged`, decoded `body`, and `attachments` (`part`, `filename`, `content_type`, `size` in bytes or `null`). Pass a `part` to `attachments --save --part`.
-- `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups by `message_id`, `in_reply_to`, and `references` (angle-bracketed IDs), and use `answered` to skip mail already replied to.
+- `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups with `--message-id ID`, `--all-folders --thread ROOT_ID` (passing `references[0]` or the first message's `message_id`), and `--unanswered` server-side rather than filtering JSON client-side.
 - `count --json` returns `{"folder": "...", "count": N}` (direct/legacy single-folder), `{"folders": [{"folder": "...", "count": N}, ...], "total": N}` (direct/legacy `--all-folders`), `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}` (named account single-folder), or `{"accounts": [{"account": "...", "folders": [...], "total": N}], "total": N}` (named account `--all-folders`).
 - `attachments --json` returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
 - `status --json` returns an array of objects with optional `account` (for named accounts), `folder`, `messages`, `unseen`, and `recent` (`u32` or `null` when unknown).
@@ -182,6 +184,8 @@ slashmail attachments --account work --folder INBOX --save \
 
 **Check inbox**: `slashmail search --limit 10`
 **Unread count**: `slashmail count --unseen`
+**Unanswered messages**: `slashmail search --unanswered --since 7d`
+**Find a full thread**: `slashmail search --all-folders --thread '<root-message-id>' --json`
 **Find emails from someone**: `slashmail search --from "name@example.com" --limit 20`
 **Recent emails**: `slashmail search --since 1d --limit 20`
 **Mailbox overview**: `slashmail status`

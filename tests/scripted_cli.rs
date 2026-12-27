@@ -23,6 +23,7 @@ struct Message {
     deleted: bool,
     seen: bool,
     flagged: bool,
+    answered: bool,
     /// Gmail `X-GM-MSGID`, shared by a message's copies in label folders.
     gmail_id: Option<u64>,
     /// INTERNALDATE as Unix seconds and its zone in minutes east of UTC;
@@ -44,6 +45,11 @@ impl Message {
     /// compares the arrival day in that zone.
     fn arrived_in(mut self, secs: i64, zone_minutes: i64) -> Self {
         self.arrival = Some((secs, zone_minutes));
+        self
+    }
+
+    fn answered(mut self) -> Self {
+        self.answered = true;
         self
     }
 }
@@ -202,6 +208,7 @@ fn dated_message(uid: u32, subject: &str, date: &str) -> Message {
         deleted: false,
         seen: false,
         flagged: false,
+        answered: false,
         gmail_id: None,
         arrival: None,
     }
@@ -214,6 +221,7 @@ fn raw_message(uid: u32, raw: &[u8]) -> Message {
         deleted: false,
         seen: false,
         flagged: false,
+        answered: false,
         gmail_id: None,
         arrival: None,
     }
@@ -387,7 +395,7 @@ fn take_astring(input: &str) -> (String, &str) {
         let body = &input[close + 3..];
         return (body[..length].to_string(), &body[length..]);
     }
-    let end = input.find(' ').unwrap_or(input.len());
+    let end = input.find([' ', ')']).unwrap_or(input.len());
     (input[..end].to_string(), &input[end..])
 }
 
@@ -502,74 +510,131 @@ fn rfc2822(secs: i64, zone_minutes: i64) -> String {
     )
 }
 
+/// Parsed RFC 3501 search key subset for the scripted IMAP server.
+enum SearchKey {
+    And(Vec<SearchKey>),
+    Or(Box<SearchKey>, Box<SearchKey>),
+    All,
+    Answered,
+    Unanswered,
+    Subject(String),
+    Uid(Vec<u32>),
+    Since((u32, usize, u32)),
+    Header(String, String),
+    Ignored,
+}
+
+fn parse_search_key(input: &str) -> (SearchKey, &str) {
+    let rest = input.trim_start();
+    if let Some(after_open) = rest.strip_prefix('(') {
+        let mut keys = Vec::new();
+        let mut cur = after_open;
+        loop {
+            cur = cur.trim_start();
+            if let Some(after_close) = cur.strip_prefix(')') {
+                return (SearchKey::And(keys), after_close);
+            }
+            assert!(!cur.is_empty(), "unterminated '(' in SEARCH query: {input}");
+            let (key, next) = parse_search_key(cur);
+            keys.push(key);
+            cur = next;
+        }
+    }
+    if let Some(after) = rest.strip_prefix("OR ") {
+        let (left, after_left) = parse_search_key(after);
+        let (right, after_right) = parse_search_key(after_left);
+        return (SearchKey::Or(Box::new(left), Box::new(right)), after_right);
+    }
+    if let Some(after) = rest.strip_prefix("SUBJECT ") {
+        let (value, remaining) = take_astring(after.trim_start());
+        return (SearchKey::Subject(value.to_lowercase()), remaining);
+    }
+    if let Some(after) = rest.strip_prefix("UID ") {
+        let (value, remaining) = take_astring(after.trim_start());
+        return (SearchKey::Uid(uid_set(&value)), remaining);
+    }
+    if let Some(after) = rest.strip_prefix("SINCE ") {
+        let (value, remaining) = take_astring(after.trim_start());
+        return (SearchKey::Since(civil_date(&value)), remaining);
+    }
+    if let Some(after) = rest.strip_prefix("HEADER ") {
+        let (field, after_field) = take_astring(after.trim_start());
+        let (value, remaining) = take_astring(after_field.trim_start());
+        return (
+            SearchKey::Header(field.to_ascii_lowercase(), value.to_lowercase()),
+            remaining,
+        );
+    }
+    let (token, remaining) = take_astring(rest);
+    let key = match token.as_str() {
+        "ALL" => SearchKey::All,
+        "ANSWERED" => SearchKey::Answered,
+        "UNANSWERED" => SearchKey::Unanswered,
+        _ => SearchKey::Ignored,
+    };
+    (key, remaining)
+}
+
+fn unfolded_headers(raw: &[u8]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let header_end = text
+        .find("\r\n\r\n")
+        .or_else(|| text.find("\n\n"))
+        .unwrap_or(text.len());
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in text[..header_end].lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, val)) = headers.last_mut() {
+                val.push(' ');
+                val.push_str(line.trim());
+            }
+        } else if let Some((name, val)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), val.trim().to_lowercase()));
+        }
+    }
+    headers
+}
+
+fn message_matches(m: &Message, key: &SearchKey) -> bool {
+    match key {
+        SearchKey::And(keys) => keys.iter().all(|k| message_matches(m, k)),
+        SearchKey::Or(left, right) => message_matches(m, left) || message_matches(m, right),
+        SearchKey::All | SearchKey::Ignored => true,
+        SearchKey::Answered => m.answered,
+        SearchKey::Unanswered => !m.answered,
+        SearchKey::Subject(s) => subject_of(&m.raw).to_lowercase().contains(s),
+        SearchKey::Uid(set) => set.contains(&m.uid),
+        SearchKey::Since(since) => {
+            let day = match m.arrival {
+                Some((secs, zone_minutes)) => {
+                    let (year, month, day, _, _) = civil(secs + zone_minutes * 60);
+                    (year as u32, month as usize, day as u32)
+                }
+                None => date_of(&m.raw),
+            };
+            day >= *since
+        }
+        SearchKey::Header(field, value) => unfolded_headers(&m.raw)
+            .iter()
+            .any(|(name, val)| name == field && val.contains(value)),
+    }
+}
+
 /// UIDs of `messages` matching `query`. SINCE compares the arrival day, or
 /// the Date header's day for messages without an arrival time.
 fn matching_uids(messages: &[Message], query: &str) -> Vec<u32> {
-    let query = query.strip_prefix("CHARSET UTF-8 ").unwrap_or(query);
-    let mut subject = None;
-    let mut uids = None;
-    let mut since = None;
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut rest = query;
-    while !rest.is_empty() {
-        rest = rest.trim_start();
-        if let Some(after) = rest.strip_prefix("SUBJECT ") {
-            let (value, remaining) = take_astring(after);
-            subject = Some(value.to_lowercase());
-            rest = remaining;
-        } else if let Some(after) = rest.strip_prefix("UID ") {
-            let (value, remaining) = take_astring(after);
-            uids = Some(uid_set(&value));
-            rest = remaining;
-        } else if let Some(after) = rest.strip_prefix("SINCE ") {
-            let (value, remaining) = take_astring(after);
-            since = Some(civil_date(&value));
-            rest = remaining;
-        } else if let Some(after) = rest.strip_prefix("HEADER ") {
-            let (field, after_field) = take_astring(after.trim_start());
-            let (value, remaining) = take_astring(after_field.trim_start());
-            headers.push((field.to_ascii_lowercase(), value.to_ascii_lowercase()));
-            rest = remaining;
-        } else {
-            let (_, remaining) = take_astring(rest);
-            rest = remaining;
-        }
+    let mut rest = query.strip_prefix("CHARSET UTF-8 ").unwrap_or(query);
+    let mut keys = Vec::new();
+    while !rest.trim_start().is_empty() {
+        let (key, next) = parse_search_key(rest);
+        keys.push(key);
+        rest = next;
     }
+    let root = SearchKey::And(keys);
     messages
         .iter()
-        .filter(|m| {
-            subject
-                .as_ref()
-                .is_none_or(|s| subject_of(&m.raw).to_lowercase().contains(s))
-        })
-        .filter(|m| uids.as_ref().is_none_or(|set| set.contains(&m.uid)))
-        .filter(|m| {
-            since.is_none_or(|since| {
-                let day = match m.arrival {
-                    Some((secs, zone_minutes)) => {
-                        let (year, month, day, _, _) = civil(secs + zone_minutes * 60);
-                        (year as u32, month as usize, day as u32)
-                    }
-                    None => date_of(&m.raw),
-                };
-                day >= since
-            })
-        })
-        .filter(|m| {
-            headers.iter().all(|(field, value)| {
-                let text = String::from_utf8_lossy(&m.raw);
-                let header_end = text
-                    .find("\r\n\r\n")
-                    .or_else(|| text.find("\n\n"))
-                    .unwrap_or(text.len());
-                text[..header_end].lines().any(|line| {
-                    line.split_once(':').is_some_and(|(name, val)| {
-                        name.trim().eq_ignore_ascii_case(field)
-                            && val.to_ascii_lowercase().contains(value)
-                    })
-                })
-            })
-        })
+        .filter(|m| message_matches(m, &root))
         .map(|m| m.uid)
         .collect()
 }
@@ -838,6 +903,7 @@ fn serve_stream<S: Read + Write>(stream: S, shared: &Mutex<State>) {
                         (message.deleted, "\\Deleted"),
                         (message.seen, "\\Seen"),
                         (message.flagged, "\\Flagged"),
+                        (message.answered, "\\Answered"),
                     ]
                     .into_iter()
                     .filter_map(|(set, name)| set.then_some(name))
@@ -3692,4 +3758,513 @@ Original body";
     );
     let drafts_idx = server.find("My Drafts").unwrap();
     assert!(server.mailboxes[drafts_idx].messages.is_empty());
+}
+
+fn thread_message(
+    uid: u32,
+    subject: &str,
+    date: &str,
+    message_id: &str,
+    in_reply_to: Option<&str>,
+    references: Option<&str>,
+) -> Message {
+    let mut raw = format!(
+        "From: alice@example.com\r\nTo: bob@example.com\r\nSubject: {subject}\r\n\
+         Date: {date}\r\nMessage-ID: <{message_id}>\r\n"
+    );
+    if let Some(irt) = in_reply_to {
+        raw.push_str(&format!("In-Reply-To: {irt}\r\n"));
+    }
+    if let Some(refs) = references {
+        raw.push_str(&format!("References: {refs}\r\n"));
+    }
+    raw.push_str(&format!("\r\nBody of {subject}\r\n"));
+    raw_message(uid, raw.as_bytes())
+}
+
+#[test]
+fn search_and_count_unanswered_and_conflict_exit_2() {
+    let state = State::new("IMAP4rev1 SORT").mailbox(
+        "INBOX",
+        &[Some(10)],
+        &[
+            message(1, "Answered one").answered(),
+            message(2, "Open one"),
+            message(3, "Open two"),
+        ],
+    );
+    let (output, server) = run(state, &["search", "--unanswered", "--json"]);
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let mut uids: Vec<u64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uid"].as_u64().unwrap())
+        .collect();
+    uids.sort_unstable();
+    assert_eq!(uids, vec![2, 3]);
+    assert!(server.commands.iter().any(|c| c.contains("UNANSWERED")));
+
+    let state = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(10)],
+        &[
+            message(1, "Answered one").answered(),
+            message(2, "Open one"),
+            message(3, "Open two"),
+        ],
+    );
+    let (output, server) = run(state, &["count", "--unanswered", "--json"]);
+    assert_success(&output);
+    let count: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(count["count"], 2);
+    assert!(server.commands.iter().any(|c| c.contains("UNANSWERED")));
+
+    let state = State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[]);
+    let (output, server) = run(state, &["search", "--answered", "--unanswered"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(server.commands.is_empty());
+}
+
+#[test]
+fn search_by_message_id_accepts_bare_and_bracketed() {
+    let m1 = thread_message(
+        1,
+        "First",
+        "Mon, 1 Apr 2026 10:00:00 +0000",
+        "alpha@example.com",
+        None,
+        None,
+    );
+    let m2 = thread_message(
+        2,
+        "Second",
+        "Mon, 1 Apr 2026 11:00:00 +0000",
+        "beta@example.com",
+        None,
+        None,
+    );
+    for arg in ["alpha@example.com", "<alpha@example.com>"] {
+        let state =
+            State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[m1.clone(), m2.clone()]);
+        let (output, server) = run(state, &["search", "--message-id", arg, "--json"]);
+        assert_success(&output);
+        let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["uid"], 1);
+        assert!(server
+            .commands
+            .iter()
+            .any(|c| c == r#"UID SEARCH HEADER Message-ID "<alpha@example.com>""#));
+    }
+}
+
+#[test]
+fn thread_filter_matches_across_commands_and_folders() {
+    let root = thread_message(
+        1,
+        "Topic",
+        "Mon, 1 Apr 2026 10:00:00 +0000",
+        "root@example.com",
+        None,
+        None,
+    )
+    .answered();
+    let reply1 = thread_message(
+        10,
+        "Re: Topic",
+        "Mon, 1 Apr 2026 11:00:00 +0000",
+        "reply1@example.com",
+        Some("<root@example.com>"),
+        None,
+    );
+    let reply2 = thread_message(
+        2,
+        "Re: Topic",
+        "Mon, 1 Apr 2026 12:00:00 +0000",
+        "reply2@example.com",
+        Some("<reply1@example.com>"),
+        Some("<root@example.com>\r\n <reply1@example.com>"),
+    );
+    let unrelated = thread_message(
+        3,
+        "Other",
+        "Mon, 1 Apr 2026 13:00:00 +0000",
+        "other@example.com",
+        None,
+        None,
+    );
+
+    let make_state = || {
+        State::new("IMAP4rev1 SORT")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[root.clone(), reply2.clone(), unrelated.clone()],
+            )
+            .mailbox("Sent", &[Some(20)], std::slice::from_ref(&reply1))
+    };
+
+    // Single-folder search matches root + deep reply in INBOX, excluding unrelated.
+    let (output, server) = run(
+        make_state(),
+        &["search", "--thread", "root@example.com", "--json"],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let uids: Vec<u64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(uids, vec![2, 1]);
+    assert!(server.commands.iter().any(|c| c.contains(
+        r#"(OR HEADER Message-ID "<root@example.com>" (OR HEADER In-Reply-To "<root@example.com>" HEADER References "<root@example.com>"))"#
+    )));
+
+    // All-folders search pulls all 3 messages across INBOX and Sent.
+    let (output, _) = run(
+        make_state(),
+        &[
+            "search",
+            "--all-folders",
+            "--thread",
+            "<root@example.com>",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+
+    // Combined with --unanswered, root is excluded and reply1 + reply2 remain.
+    let (output, _) = run(
+        make_state(),
+        &[
+            "search",
+            "--all-folders",
+            "--thread",
+            "root@example.com",
+            "--unanswered",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let mut ids: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["message_id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["<reply1@example.com>", "<reply2@example.com>"]);
+
+    // `read --thread -n 10` returns both INBOX messages.
+    let (output, _) = run(
+        make_state(),
+        &["read", "--thread", "root@example.com", "-n", "10", "--json"],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+
+    // `count --thread` counts both INBOX messages.
+    let (output, _) = run(
+        make_state(),
+        &["count", "--thread", "root@example.com", "--json"],
+    );
+    assert_success(&output);
+    let count: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(count["count"], 2);
+}
+
+#[test]
+fn thread_filter_preserves_precedence_with_since_window_narrowing() {
+    let now = now_secs();
+    let mut msgs = Vec::new();
+    for uid in 1..=510_u32 {
+        let m = thread_message(
+            uid,
+            "Thread msg",
+            &rfc2822(now, 0),
+            &format!("msg-{uid}@example.com"),
+            Some("<root@example.com>"),
+            None,
+        )
+        .arrived(now);
+        msgs.push(m);
+    }
+    // Add a newer unrelated message to confirm the OR clause does not leak.
+    let unrelated = thread_message(
+        511,
+        "Unrelated",
+        &rfc2822(now + 60, 0),
+        "unrelated@example.com",
+        None,
+        None,
+    )
+    .arrived(now + 60);
+    msgs.push(unrelated);
+
+    let state = State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &msgs);
+    let (output, server) = run(
+        state,
+        &[
+            "search",
+            "--thread",
+            "root@example.com",
+            "--unanswered",
+            "-n",
+            "2",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let uids: Vec<u64> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["uid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(uids, vec![510, 509]);
+    assert!(
+        server.commands.iter().any(|c| c.contains(" SINCE ")),
+        "expected SINCE window narrowing, got: {:?}",
+        server.commands
+    );
+}
+
+#[test]
+fn non_ascii_message_id_and_thread_gate_on_literal_capabilities() {
+    let msg = thread_message(
+        1,
+        "Café",
+        "Mon, 1 Apr 2026 10:00:00 +0000",
+        "café@example.com",
+        None,
+        None,
+    );
+
+    for caps in ["IMAP4rev1 LITERAL+", "IMAP4rev1 LITERAL-"] {
+        let state = State::new(caps).mailbox("INBOX", &[Some(10)], std::slice::from_ref(&msg));
+        let (output, _) = run(
+            state,
+            &["search", "--message-id", "café@example.com", "--json"],
+        );
+        assert_success(&output);
+        let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["uid"], 1);
+
+        let state = State::new(caps).mailbox("INBOX", &[Some(10)], std::slice::from_ref(&msg));
+        let (output, _) = run(state, &["search", "--thread", "café@example.com", "--json"]);
+        assert_success(&output);
+        let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["uid"], 1);
+    }
+
+    let state = State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[msg]);
+    let (output, server) = run(state, &["search", "--thread", "café@example.com"]);
+    assert_failure(&output, "LITERAL+ or LITERAL-");
+    assert!(
+        !server.commands.iter().any(|c| c.starts_with("UID SEARCH")),
+        "must fail before searching: {:?}",
+        server.commands
+    );
+}
+
+#[test]
+fn malformed_thread_and_uid_conflicts_exit_2_before_connecting() {
+    let state = State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[message(1, "One")]);
+    for args in [
+        vec!["search", "--message-id", "<>"],
+        vec!["search", "--thread", "bad id@example.com"],
+        vec!["mark", "--uid", "1", "--unanswered", "--read"],
+        vec!["delete", "--uid", "1", "--message-id", "a@b.com"],
+        vec![
+            "move", "--uid", "1", "--dest", "Archive", "--thread", "a@b.com",
+        ],
+    ] {
+        let state_ref = State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[message(1, "One")]);
+        let (output, server) = run(state_ref, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            server.commands.is_empty(),
+            "{args:?}: {:?}",
+            server.commands
+        );
+    }
+    drop(state);
+}
+
+#[test]
+fn message_id_filter_verifies_exact_match_before_limit_count_and_delete() {
+    let exact = thread_message(
+        1,
+        "Exact match",
+        "Mon, 1 Apr 2026 10:00:00 +0000",
+        "abc@example.com",
+        None,
+        None,
+    );
+    let upper = thread_message(
+        2,
+        "Uppercase variant",
+        "Mon, 1 Apr 2026 11:00:00 +0000",
+        "ABC@example.com",
+        None,
+        None,
+    );
+    let comment_raw = b"From: alice@example.com\r\nTo: bob@example.com\r\n\
+        Subject: Comment false positive\r\n\
+        Date: Mon, 1 Apr 2026 12:00:00 +0000\r\n\
+        Message-ID: <other@example.com> (see <abc@example.com>)\r\n\r\nBody\r\n";
+    let comment = raw_message(3, comment_raw);
+    let encoded_comment_raw = b"From: alice@example.com\r\nTo: bob@example.com\r\n\
+        Subject: Encoded paren comment false positive\r\n\
+        Date: Mon, 1 Apr 2026 13:00:00 +0000\r\n\
+        Message-ID: (note =?UTF-8?Q?=29?= <abc@example.com>) <other@example.com>\r\n\r\nBody\r\n";
+    let encoded_comment = raw_message(4, encoded_comment_raw);
+    let domain_literal_raw = b"From: alice@example.com\r\nTo: bob@example.com\r\n\
+        Subject: Domain literal false positive\r\n\
+        Date: Mon, 1 Apr 2026 14:00:00 +0000\r\n\
+        Message-ID: <other@[<abc@example.com>]>\r\n\r\nBody\r\n";
+    let domain_literal = raw_message(5, domain_literal_raw);
+    let obs_comment_raw = b"From: alice@example.com\r\nTo: bob@example.com\r\n\
+        Subject: Obsolete local-part comment false positive\r\n\
+        Date: Mon, 1 Apr 2026 15:00:00 +0000\r\n\
+        Message-ID: <other(see <abc@example.com>)@example.org>\r\n\r\nBody\r\n";
+    let obs_comment = raw_message(6, obs_comment_raw);
+
+    // `search --message-id ... -n 1` backfills past newer false positives, both with and without SORT.
+    for caps in ["IMAP4rev1 SORT", "IMAP4rev1"] {
+        let state = State::new(caps).mailbox(
+            "INBOX",
+            &[Some(10)],
+            &[
+                exact.clone(),
+                upper.clone(),
+                comment.clone(),
+                encoded_comment.clone(),
+                domain_literal.clone(),
+                obs_comment.clone(),
+            ],
+        );
+        let (output, _) = run(
+            state,
+            &[
+                "search",
+                "--message-id",
+                "abc@example.com",
+                "-n",
+                "1",
+                "--json",
+            ],
+        );
+        assert_success(&output);
+        let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1, "{caps}");
+        assert_eq!(rows[0]["uid"], 1, "{caps}");
+    }
+
+    // `read --message-id` (default -n 1) returns only UID 1.
+    let state = State::new("IMAP4rev1 SORT").mailbox(
+        "INBOX",
+        &[Some(10)],
+        &[
+            exact.clone(),
+            upper.clone(),
+            comment.clone(),
+            encoded_comment.clone(),
+            domain_literal.clone(),
+            obs_comment.clone(),
+        ],
+    );
+    let (output, _) = run(
+        state,
+        &["read", "--message-id", "abc@example.com", "--json"],
+    );
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["uid"], 1);
+
+    // `count --message-id` returns 1 in both single-folder and --all-folders modes,
+    // and issues a Message-ID-only BODY.PEEK fetch.
+    for args in [
+        vec!["count", "--message-id", "abc@example.com", "--json"],
+        vec![
+            "count",
+            "--all-folders",
+            "--message-id",
+            "abc@example.com",
+            "--json",
+        ],
+    ] {
+        let state = State::new("IMAP4rev1")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[
+                    exact.clone(),
+                    upper.clone(),
+                    comment.clone(),
+                    encoded_comment.clone(),
+                    domain_literal.clone(),
+                    obs_comment.clone(),
+                ],
+            )
+            .mailbox("Archive", &[Some(20)], std::slice::from_ref(&upper));
+        let (output, server) = run(state, &args);
+        assert_success(&output);
+        let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let count = json.get("total").or_else(|| json.get("count")).unwrap();
+        assert_eq!(count, 1, "{args:?}: {json}");
+        let fetches: Vec<&str> = server
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("UID FETCH "))
+            .map(String::as_str)
+            .collect();
+        assert!(!fetches.is_empty(), "{args:?}: {:?}", server.commands);
+        for cmd in fetches {
+            assert!(
+                cmd.contains("(UID BODY.PEEK[HEADER.FIELDS (Message-ID)])"),
+                "{cmd}"
+            );
+            assert!(!cmd.contains("Subject"), "{cmd}");
+            assert!(!cmd.contains("FLAGS"), "{cmd}");
+            assert!(!cmd.contains("RFC822.SIZE"), "{cmd}");
+        }
+    }
+
+    // `delete --message-id --yes` moves only UID 1 to Trash, leaving UIDs 2..=6 in INBOX.
+    let state = State::new("IMAP4rev1 MOVE")
+        .mailbox(
+            "INBOX",
+            &[Some(10)],
+            &[
+                exact,
+                upper,
+                comment,
+                encoded_comment,
+                domain_literal,
+                obs_comment,
+            ],
+        )
+        .mailbox("Trash", &[Some(20)], &[]);
+    let (output, server) = run(
+        state,
+        &["delete", "--message-id", "abc@example.com", "--yes"],
+    );
+    assert_success(&output);
+    assert_eq!(server.uids("Trash"), vec![1]);
+    let mut remaining = server.uids("INBOX");
+    remaining.sort_unstable();
+    assert_eq!(remaining, vec![2, 3, 4, 5, 6]);
 }

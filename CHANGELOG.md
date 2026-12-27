@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `--unanswered` (conflicting with `--answered`), `--message-id <ID>`, and `--thread <ID>` search filters on shared `FilterArgs` (`search`, `read`, `count`, `delete`, `move`, `mark`, and `export`, and added to `--uid` conflicts): `--message-id` searches `HEADER Message-ID`, `--thread` searches `Message-ID`, `In-Reply-To`, and `References` with RFC 3501 `OR`, IDs accept bare or `<angle-bracketed>` values normalized to `<id>` (validated before config/network I/O, exit `2`), and non-ASCII IDs use UTF-8 literals gated by `LITERAL+`/`LITERAL-`
 - `--sender-only` and repeatable `--to`, `--cc`, and `--bcc` recipient overrides on `reply` (preserving reply-all as the default): `--sender-only` replies only to `Reply-To` (or `From`) with empty derived `Cc`; explicit `--to`/`--cc` replace their derived lists, `--bcc` sets `Bcc`, omitted flags keep derived values, and explicit addresses are validated before stdin/IMAP I/O and kept verbatim (allowing self-BCC)
 - Repeatable `--uid <UID>` option on `delete`, `move`, `mark`, and `export` to target exact messages in the selected folder; deduplicates repeated UIDs, conflicts at parse time with `--all-folders`, `--limit`, and search filter flags, and aborts before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing
 - `--dry-run` option for `export` to preview matched messages and planned `.eml` destination paths without creating directories, fetching full bodies, prompting, or writing files

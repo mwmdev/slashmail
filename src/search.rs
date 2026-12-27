@@ -35,7 +35,10 @@ pub struct SearchCriteria {
     pub flagged: bool,
     pub unflagged: bool,
     pub answered: bool,
+    pub unanswered: bool,
     pub draft: bool,
+    pub message_id: Option<String>,
+    pub thread: Option<String>,
     pub limit: Option<usize>,
     /// Order rows by [`MessageRow::sort_time`] on the client instead of with
     /// server SORT, because they will be merged with other accounts' rows by
@@ -191,6 +194,35 @@ fn parse_date(s: &str) -> Result<String> {
     })
 }
 
+/// Validate and normalize a `--message-id` or `--thread` filter value to `<id>`.
+/// Accepts bare (`abc@example.com`) or angle-bracketed (`<abc@example.com>`)
+/// IDs, trims outer whitespace, and rejects empty values or values containing
+/// whitespace, control characters, or extra angle brackets.
+pub fn normalize_message_id_filter(value: &str, flag: &str) -> Result<String> {
+    if value.chars().any(char::is_control) {
+        bail!(
+            "--{flag} must be a valid Message-ID without whitespace, control characters, or extra angle brackets"
+        );
+    }
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(trimmed);
+    if inner.is_empty() {
+        bail!("--{flag} must not be empty");
+    }
+    if inner
+        .chars()
+        .any(|c| c.is_whitespace() || c == '<' || c == '>')
+    {
+        bail!(
+            "--{flag} must be a valid Message-ID without whitespace, control characters, or extra angle brackets"
+        );
+    }
+    Ok(format!("<{inner}>"))
+}
+
 pub fn build_query(criteria: &SearchCriteria) -> Result<String> {
     let mut queries = build_queries(criteria)?;
     if queries.len() > 1 {
@@ -252,11 +284,31 @@ pub fn build_queries(criteria: &SearchCriteria) -> Result<Vec<String>> {
     if criteria.unflagged {
         filter_parts.push("UNFLAGGED".to_string());
     }
+    if criteria.answered && criteria.unanswered {
+        bail!("Cannot use --answered and --unanswered together");
+    }
     if criteria.answered {
         filter_parts.push("ANSWERED".to_string());
     }
+    if criteria.unanswered {
+        filter_parts.push("UNANSWERED".to_string());
+    }
     if criteria.draft {
         filter_parts.push("DRAFT".to_string());
+    }
+    if let Some(ref message_id) = criteria.message_id {
+        let normalized = normalize_message_id_filter(message_id, "message-id")?;
+        filter_parts.push(format!(
+            "HEADER Message-ID {}",
+            quote_search_term(&normalized)
+        ));
+    }
+    if let Some(ref thread) = criteria.thread {
+        let normalized = normalize_message_id_filter(thread, "thread")?;
+        let term = quote_search_term(&normalized);
+        filter_parts.push(format!(
+            "(OR HEADER Message-ID {term} (OR HEADER In-Reply-To {term} HEADER References {term}))"
+        ));
     }
 
     if criteria.uids.is_empty() {
@@ -391,15 +443,28 @@ pub fn build_uid_set(uids: &[u32]) -> Vec<String> {
 /// otherwise rows are ordered by [`MessageRow::sort_time`], the key results
 /// are merged by, so cutting each folder or account to `limit` keeps the
 /// overall newest.
+#[derive(Clone, Copy)]
+struct FetchOptions<'a> {
+    allowed_uids: Option<&'a HashSet<u32>>,
+    exact_message_id: Option<&'a str>,
+    merged: bool,
+    server_sort: bool,
+    limit: Option<usize>,
+}
+
 fn fetch_messages(
     session: &mut ImapSession,
     folder: &ListedMailbox,
     queries: &[String],
-    allowed_uids: Option<&HashSet<u32>>,
-    merged: bool,
-    server_sort: bool,
-    limit: Option<usize>,
+    options: FetchOptions<'_>,
 ) -> Result<Vec<MessageRow>> {
+    let FetchOptions {
+        allowed_uids,
+        exact_message_id,
+        merged,
+        server_sort,
+        limit,
+    } = options;
     let mut mailbox = session.examine_listed(folder).with_context(|| {
         format!(
             "Failed to examine folder '{}'",
@@ -409,6 +474,7 @@ fn fetch_messages(
     let rows = RowFetch {
         folder,
         uid_validity: mailbox.opened().uid_validity,
+        exact_message_id,
     };
 
     let mut messages = if queries.len() == 1 {
@@ -530,6 +596,7 @@ fn newest_by_date(
         .filter(|uid| allowed_uids.is_none_or(|allowed| allowed.contains(uid)))
         .collect();
     let mut fetched = HashMap::new();
+    let mut fetched_uids = HashSet::new();
 
     if let Some(n) = limit.filter(|&n| uids.len() > n.max(NARROW_ABOVE)) {
         let now = now_epoch_secs();
@@ -551,8 +618,9 @@ fn newest_by_date(
             let missing: Vec<u32> = window
                 .iter()
                 .copied()
-                .filter(|uid| !fetched.contains_key(uid))
+                .filter(|uid| !fetched_uids.contains(uid))
                 .collect();
+            fetched_uids.extend(missing.iter().copied());
             fetched.extend(rows.fetch(mailbox, &missing)?);
             let mut newest: Vec<(i64, u32)> = window
                 .iter()
@@ -573,7 +641,7 @@ fn newest_by_date(
 
     let missing: Vec<u32> = uids
         .into_iter()
-        .filter(|uid| !fetched.contains_key(uid))
+        .filter(|uid| !fetched_uids.contains(uid))
         .collect();
     fetched.extend(rows.fetch(mailbox, &missing)?);
     let mut messages: Vec<MessageRow> = fetched.into_values().collect();
@@ -584,10 +652,92 @@ fn newest_by_date(
     Ok(messages)
 }
 
+/// Unfold a raw RFC 5322 header value by removing CRLF/LF before folding
+/// whitespace without decoding RFC 2047 encoded words (`=?...?=`).
+fn unfold_raw_header_value(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'\n'
+            && matches!(bytes[i + 2], b' ' | b'\t')
+        {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\n' && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Extract the first parsed angle-bracketed Message-ID from raw header bytes,
+/// ignoring comments and quoted strings before any RFC 2047 encoded-word
+/// decoding. Mirrors [`RowFetch::row`] semantics.
+fn extract_first_message_id(header_bytes: &[u8]) -> Option<String> {
+    if let Ok((headers, _)) = mailparse::parse_headers(header_bytes) {
+        for h in &headers {
+            if h.get_key().eq_ignore_ascii_case("message-id") {
+                return message_ids(&unfold_raw_header_value(h.get_value_raw()))
+                    .into_iter()
+                    .next();
+            }
+        }
+        return None;
+    }
+    for line in String::from_utf8_lossy(header_bytes).lines() {
+        if let Some(v) = line.strip_prefix("Message-ID: ") {
+            return message_ids(v).into_iter().next();
+        }
+    }
+    None
+}
+
+/// Filter candidate UIDs returned by `HEADER Message-ID` to those whose parsed
+/// first `Message-ID` header matches `expected_message_id` exactly
+/// (case-sensitive, ignoring header comments). Uses a `Message-ID`-only
+/// `BODY.PEEK` fetch via [`VerifiedReadMailbox::fetch_message_id_headers`].
+pub fn filter_exact_message_id_uids(
+    mailbox: &mut VerifiedReadMailbox<'_>,
+    folder: &str,
+    uids: &HashSet<u32>,
+    expected_message_id: &str,
+) -> Result<HashSet<u32>> {
+    if uids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sorted: Vec<u32> = uids.iter().copied().collect();
+    let mut exact = HashSet::new();
+    for chunk in &build_uid_set(&sorted) {
+        let (headers, had_invalid_uid) = mailbox.fetch_message_id_headers(chunk, uids)?;
+        if had_invalid_uid {
+            eprintln!(
+                "Warning: skipping fetched message(s) with missing/invalid UID in '{}'",
+                sanitize_folder_name(folder)
+            );
+        }
+        for (uid, header_bytes) in headers {
+            if extract_first_message_id(&header_bytes).as_deref() == Some(expected_message_id) {
+                exact.insert(uid);
+            }
+        }
+    }
+    Ok(exact)
+}
+
 /// Builds header rows for UIDs of the selected mailbox.
 struct RowFetch<'a> {
     folder: &'a ListedMailbox,
     uid_validity: Option<u32>,
+    exact_message_id: Option<&'a str>,
 }
 
 impl RowFetch<'_> {
@@ -610,8 +760,14 @@ impl RowFetch<'_> {
                 );
             }
             for header in headers {
-                let uid = header.uid;
-                by_uid.insert(uid, self.row(&header));
+                let row = self.row(&header);
+                if self
+                    .exact_message_id
+                    .is_some_and(|expected| row.message_id.as_deref() != Some(expected))
+                {
+                    continue;
+                }
+                by_uid.insert(row.uid, row);
             }
         }
         Ok(by_uid)
@@ -633,13 +789,18 @@ impl RowFetch<'_> {
                     "from" if from.is_none() => from = Some(h.get_value()),
                     "date" if date.is_none() => date = Some(h.get_value()),
                     "message-id" if message_id.is_none() => {
-                        message_id = Some(message_ids(&h.get_value()).into_iter().next());
+                        message_id = Some(
+                            message_ids(&unfold_raw_header_value(h.get_value_raw()))
+                                .into_iter()
+                                .next(),
+                        );
                     }
                     "in-reply-to" if in_reply_to.is_none() => {
-                        in_reply_to = Some(message_ids(&h.get_value()));
+                        in_reply_to =
+                            Some(message_ids(&unfold_raw_header_value(h.get_value_raw())));
                     }
                     "references" if references.is_none() => {
-                        references = Some(message_ids(&h.get_value()));
+                        references = Some(message_ids(&unfold_raw_header_value(h.get_value_raw())));
                     }
                     _ => {}
                 }
@@ -707,12 +868,13 @@ impl RowFetch<'_> {
 
 /// Extract every angle-bracketed message ID from a Message-ID, In-Reply-To,
 /// or References header value, keeping the brackets. Brackets inside
-/// comments `(...)` or quoted strings outside an ID are ignored, as are
-/// commas, legacy phrases, and malformed tokens.
+/// comments `(...)`, quoted strings, or `[...]` domain literals are ignored,
+/// as are commas, legacy phrases, and malformed tokens.
 pub fn message_ids(value: &str) -> Vec<String> {
     let mut ids = Vec::new();
     let mut comment_depth = 0usize;
     let mut in_quote = false;
+    let mut in_domain_literal = false;
     let mut escaped = false;
     // Byte offset just after the current '<', and whether the ID so far is valid.
     let mut open: Option<(usize, bool)> = None;
@@ -722,7 +884,7 @@ pub fn message_ids(value: &str) -> Vec<String> {
             escaped = false;
             continue;
         }
-        if character == '\\' && (in_quote || comment_depth > 0) {
+        if character == '\\' && (in_quote || comment_depth > 0 || in_domain_literal) {
             escaped = true;
             continue;
         }
@@ -730,6 +892,23 @@ pub fn message_ids(value: &str) -> Vec<String> {
             match character {
                 '(' => comment_depth += 1,
                 ')' => comment_depth -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        if in_domain_literal {
+            match character {
+                ']' => in_domain_literal = false,
+                '[' => {
+                    if let Some((_, valid)) = open.as_mut() {
+                        *valid = false;
+                    }
+                }
+                c if c.is_whitespace() || c.is_control() => {
+                    if let Some((_, valid)) = open.as_mut() {
+                        *valid = false;
+                    }
+                }
                 _ => {}
             }
             continue;
@@ -748,12 +927,17 @@ pub fn message_ids(value: &str) -> Vec<String> {
         }
         match (character, open.as_mut()) {
             ('<', _) => open = Some((index + 1, true)),
+            ('[', Some(_)) => in_domain_literal = true,
             ('>', Some((start, valid))) => {
                 let inner = &value[*start..index];
                 if *valid && !inner.is_empty() {
                     ids.push(format!("<{inner}>"));
                 }
                 open = None;
+            }
+            ('(', Some((_, valid))) => {
+                *valid = false;
+                comment_depth = 1;
             }
             ('(', None) => comment_depth = 1,
             (c, Some((_, valid))) if c.is_whitespace() || c.is_control() => *valid = false,
@@ -879,6 +1063,11 @@ pub fn search_excluding(
     }
     let allowed_uids: Option<HashSet<u32>> =
         (!criteria.uids.is_empty()).then(|| criteria.uids.iter().copied().collect());
+    let exact_message_id = criteria
+        .message_id
+        .as_deref()
+        .map(|value| normalize_message_id_filter(value, "message-id"))
+        .transpose()?;
 
     if criteria.all_folders {
         // INBOX first: of a Gmail message's label copies the first one found
@@ -899,10 +1088,13 @@ pub fn search_excluding(
                 session,
                 folder,
                 &queries,
-                allowed_uids.as_ref(),
-                true,
-                false,
-                criteria.limit,
+                FetchOptions {
+                    allowed_uids: allowed_uids.as_ref(),
+                    exact_message_id: exact_message_id.as_deref(),
+                    merged: true,
+                    server_sort: false,
+                    limit: criteria.limit,
+                },
             ) {
                 Ok(msgs) => all_messages.extend(msgs),
                 Err(e) => {
@@ -933,10 +1125,13 @@ pub fn search_excluding(
             session,
             &listed,
             &queries,
-            allowed_uids.as_ref(),
-            false,
-            !criteria.client_order,
-            criteria.limit,
+            FetchOptions {
+                allowed_uids: allowed_uids.as_ref(),
+                exact_message_id: exact_message_id.as_deref(),
+                merged: false,
+                server_sort: !criteria.client_order,
+                limit: criteria.limit,
+            },
         )
     }
 }
@@ -1591,6 +1786,30 @@ mod tests {
             message_ids(r#"<"john doe"@example.com> (nested (<no@x>) \) ok) <after@x>"#),
             [r#"<"john doe"@example.com>"#, "<after@x>"]
         );
+        // Angle brackets inside RFC 5322 domain literals (`[...]`) stay part of the enclosing ID.
+        assert_eq!(
+            message_ids("<other@[<abc@example.com>]>"),
+            ["<other@[<abc@example.com>]>"]
+        );
+        assert_eq!(
+            message_ids(r"<other@[\]<abc@example.com>]> <next@x>"),
+            [r"<other@[\]<abc@example.com>]>", "<next@x>"]
+        );
+        // Double quotes inside RFC 5322 domain literals are ordinary dtext, not quoted-string delimiters.
+        assert_eq!(
+            message_ids(r#"<other@[a"b]> <next@x>"#),
+            [r#"<other@[a"b]>"#, "<next@x>"]
+        );
+        assert_eq!(
+            message_ids(r#"<other@["]> <root@example.com>"#),
+            [r#"<other@["]>"#, "<root@example.com>"]
+        );
+        // Comments inside obsolete RFC 5322 §4.5.4 Message-ID local parts cannot inject a nested ID.
+        assert!(message_ids("<other(see <abc@example.com>)@example.org>").is_empty());
+        assert_eq!(
+            message_ids("<other(see <abc@example.com>)@example.org> <next@x>"),
+            ["<next@x>"]
+        );
     }
 
     /// Helper to build a default SearchCriteria with all fields set to None/false.
@@ -1614,7 +1833,10 @@ mod tests {
             flagged: false,
             unflagged: false,
             answered: false,
+            unanswered: false,
             draft: false,
+            message_id: None,
+            thread: None,
             limit: None,
             client_order: false,
         }
@@ -1654,6 +1876,152 @@ mod tests {
         let mut c = default_test_criteria();
         c.answered = true;
         assert_eq!(build_query(&c).unwrap(), "ANSWERED");
+    }
+
+    #[test]
+    fn build_query_unanswered_and_conflict() {
+        let mut c = default_test_criteria();
+        c.unanswered = true;
+        assert_eq!(build_query(&c).unwrap(), "UNANSWERED");
+
+        c.answered = true;
+        assert_eq!(
+            build_query(&c).unwrap_err().to_string(),
+            "Cannot use --answered and --unanswered together"
+        );
+    }
+
+    #[test]
+    fn build_query_message_id_normalizes_bare_and_bracketed() {
+        for input in [
+            "abc@example.com",
+            "<abc@example.com>",
+            "  abc@example.com  ",
+            "  <abc@example.com>  ",
+        ] {
+            let mut c = default_test_criteria();
+            c.message_id = Some(input.into());
+            assert_eq!(
+                build_query(&c).unwrap(),
+                r#"HEADER Message-ID "<abc@example.com>""#,
+                "{input:?}"
+            );
+        }
+        // Legacy ID without '@' still round-trips cleanly.
+        let mut c = default_test_criteria();
+        c.message_id = Some("legacy-id-123".into());
+        assert_eq!(
+            build_query(&c).unwrap(),
+            r#"HEADER Message-ID "<legacy-id-123>""#
+        );
+    }
+
+    #[test]
+    fn build_query_thread_emits_parenthesized_or_header_query() {
+        for input in ["root@example.com", "<root@example.com>"] {
+            let mut c = default_test_criteria();
+            c.thread = Some(input.into());
+            assert_eq!(
+                build_query(&c).unwrap(),
+                r#"(OR HEADER Message-ID "<root@example.com>" (OR HEADER In-Reply-To "<root@example.com>" HEADER References "<root@example.com>"))"#,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_query_message_id_and_thread_reject_invalid_values() {
+        for flag in ["message-id", "thread"] {
+            for bad in [
+                "",
+                "   ",
+                "<>",
+                "<   >",
+                "<unclosed@example.com",
+                "unopened@example.com>",
+                "<<double@example.com>>",
+                "<a b@example.com>",
+                "a\tb@example.com",
+                "a@b.com\r\n",
+                "a\r\nb@c.com",
+                "a\0b@c.com",
+                "a\u{1b}b@c.com",
+            ] {
+                let mut c = default_test_criteria();
+                if flag == "message-id" {
+                    c.message_id = Some(bad.into());
+                } else {
+                    c.thread = Some(bad.into());
+                }
+                let err = build_query(&c).unwrap_err().to_string();
+                assert!(
+                    err.starts_with(&format!("--{flag} ")),
+                    "{flag} {bad:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_query_non_ascii_message_id_and_thread_use_utf8_literals() {
+        let id = "café@example.com";
+        let bracketed = format!("<{id}>");
+        let literal = format!("{{{}+}}\r\n{bracketed}", bracketed.len());
+
+        let mut c = default_test_criteria();
+        c.message_id = Some(id.into());
+        let msg_query = build_query(&c).unwrap();
+        assert_eq!(msg_query, format!("HEADER Message-ID {literal}"));
+        assert!(validate_query_literals(true, false, &msg_query).is_ok());
+        assert!(validate_query_literals(false, true, &msg_query).is_ok());
+        assert_eq!(
+            validate_query_literals(false, false, &msg_query)
+                .unwrap_err()
+                .to_string(),
+            NON_ASCII_SEARCH_UNSUPPORTED
+        );
+
+        let mut c = default_test_criteria();
+        c.thread = Some(id.into());
+        let thread_query = build_query(&c).unwrap();
+        assert_eq!(
+            thread_query,
+            format!("(OR HEADER Message-ID {literal} (OR HEADER In-Reply-To {literal} HEADER References {literal}))")
+        );
+        assert!(validate_query_literals(true, false, &thread_query).is_ok());
+        assert!(validate_query_literals(false, true, &thread_query).is_ok());
+        assert_eq!(
+            validate_query_literals(false, false, &thread_query)
+                .unwrap_err()
+                .to_string(),
+            NON_ASCII_SEARCH_UNSUPPORTED
+        );
+
+        // Over LITERAL- limit (4096 bytes) fails with LITERAL- only, succeeds with LITERAL+.
+        let long_id = format!("{}é@example.com", "a".repeat(4100));
+        let mut c = default_test_criteria();
+        c.thread = Some(long_id);
+        let long_query = build_query(&c).unwrap();
+        assert!(validate_query_literals(true, false, &long_query).is_ok());
+        assert_eq!(
+            validate_query_literals(false, true, &long_query)
+                .unwrap_err()
+                .to_string(),
+            LONG_LITERAL_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn build_query_thread_combines_with_filters_and_uids() {
+        let mut c = default_test_criteria();
+        c.uids = vec![10, 11];
+        c.unanswered = true;
+        c.since = Some("2026-01-15".into());
+        c.thread = Some("root@example.com".into());
+        assert_eq!(
+            build_query(&c).unwrap(),
+            r#"UID 10:11 SINCE 15-Jan-2026 UNANSWERED (OR HEADER Message-ID "<root@example.com>" (OR HEADER In-Reply-To "<root@example.com>" HEADER References "<root@example.com>"))"#
+        );
     }
 
     #[test]
@@ -1901,9 +2269,112 @@ mod tests {
         let rf = RowFetch {
             folder: &inbox,
             uid_validity: Some(1),
+            exact_message_id: None,
         };
         let map = rf.fetch(&mut mailbox, &[5]).unwrap();
         assert!(map.is_empty(), "flags-only FETCH must not create blank row");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn extract_first_message_id_ignores_comments_and_exact_filter_rejects_case_mismatch() {
+        let encoded_comment =
+            b"Message-ID: (note =?UTF-8?Q?=29?= <abc@example.com>) <other@example.com>\r\n\r\n";
+        let domain_literal = b"Message-ID: <other@[<abc@example.com>]>\r\n\r\n";
+        let folded = b"Message-ID:\r\n <abc@example.com>\r\n\r\n";
+        assert_eq!(
+            extract_first_message_id(
+                b"Message-ID: <other@example.com> (see <abc@example.com>)\r\n\r\n"
+            )
+            .as_deref(),
+            Some("<other@example.com>")
+        );
+        assert_eq!(
+            extract_first_message_id(encoded_comment).as_deref(),
+            Some("<other@example.com>")
+        );
+        assert_eq!(
+            extract_first_message_id(domain_literal).as_deref(),
+            Some("<other@[<abc@example.com>]>")
+        );
+        assert_eq!(
+            extract_first_message_id(folded).as_deref(),
+            Some("<abc@example.com>")
+        );
+        assert_eq!(
+            extract_first_message_id(b"Message-ID: <ABC@example.com>\r\n\r\n").as_deref(),
+            Some("<ABC@example.com>")
+        );
+        assert_eq!(extract_first_message_id(b"Subject: No ID\r\n\r\n"), None);
+
+        let inbox = ListedMailbox::from_listed("INBOX".into()).unwrap();
+        let rf = RowFetch {
+            folder: &inbox,
+            uid_validity: Some(1),
+            exact_message_id: Some("<abc@example.com>"),
+        };
+        let header_for = |uid, raw: &[u8]| FetchedHeader {
+            uid,
+            header_bytes: raw.to_vec(),
+            size: 100,
+            seen: false,
+            answered: false,
+            flagged: false,
+            arrival: None,
+        };
+        assert_eq!(
+            rf.row(&header_for(1, encoded_comment))
+                .message_id
+                .as_deref(),
+            Some("<other@example.com>")
+        );
+        assert_eq!(
+            rf.row(&header_for(2, folded)).message_id.as_deref(),
+            Some("<abc@example.com>")
+        );
+
+        use std::io::{BufRead, Write};
+        let h1 = b"Message-ID: <abc@example.com>\r\n\r\n";
+        let h2 = b"Message-ID: <ABC@example.com>\r\n\r\n";
+        let h3 = b"Message-ID: <other@example.com> (see <abc@example.com>)\r\n\r\n";
+        let h4 = encoded_comment;
+
+        let (mut session, server) = scripted_search_session("IMAP4rev1", move |reader, stream| {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            write!(
+                stream,
+                "* 4 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{tag} OK [READ-ONLY] examine\r\n"
+            )
+            .unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            let tag = line.split_whitespace().next().unwrap().to_string();
+            assert!(
+                line.contains("BODY.PEEK[HEADER.FIELDS (Message-ID)]"),
+                "{line}"
+            );
+            for (uid, hdr) in [(1, &h1[..]), (2, &h2[..]), (3, &h3[..]), (4, &h4[..])] {
+                write!(
+                    stream,
+                    "* {uid} FETCH (UID {uid} BODY[HEADER.FIELDS (Message-ID)] {{{}}}\r\n",
+                    hdr.len()
+                )
+                .unwrap();
+                stream.write_all(hdr).unwrap();
+                write!(stream, ")\r\n").unwrap();
+            }
+            write!(stream, "{tag} OK fetch\r\n").unwrap();
+        });
+
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
+        let candidates = HashSet::from([1, 2, 3, 4]);
+        let exact =
+            filter_exact_message_id_uids(&mut mailbox, "INBOX", &candidates, "<abc@example.com>")
+                .unwrap();
+        assert_eq!(exact, HashSet::from([1]));
         server.join().unwrap();
     }
 

@@ -187,7 +187,10 @@ mod tests {
             flagged: false,
             unflagged: false,
             answered: false,
+            unanswered: false,
             draft: false,
+            message_id: None,
+            thread: None,
             limit: None,
             client_order: false,
         }

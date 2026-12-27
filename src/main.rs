@@ -100,7 +100,7 @@ enum Commands {
     Export(ExportArgs),
     /// Search + set/unset flags on matching messages
     Mark(MarkArgs),
-    /// Count matching messages (no header or body fetch)
+    /// Count matching messages (no body fetch)
     Count(CountArgs),
     /// Show mailbox quota usage
     Quota(QuotaArgs),
@@ -309,12 +309,24 @@ struct FilterArgs {
     unflagged: bool,
 
     /// Only replied-to messages
-    #[arg(long)]
+    #[arg(long, conflicts_with = "unanswered")]
     answered: bool,
+
+    /// Only unanswered messages
+    #[arg(long, conflicts_with = "answered")]
+    unanswered: bool,
 
     /// Only draft messages
     #[arg(long)]
     draft: bool,
+
+    /// Exact Message-ID header match (bare or <angle-bracketed>)
+    #[arg(long, value_name = "ID")]
+    message_id: Option<String>,
+
+    /// Messages in a thread matching ID in Message-ID, In-Reply-To, or References
+    #[arg(long, value_name = "ID")]
+    thread: Option<String>,
 }
 
 #[derive(Parser)]
@@ -350,7 +362,7 @@ struct ReadArgs {
 }
 
 /// Argument IDs that conflict with `--uid` on `delete`, `move`, `mark`, and `export`.
-const UID_CONFLICTS: [&str; 18] = [
+const UID_CONFLICTS: [&str; 21] = [
     "all_folders",
     "limit",
     "subject",
@@ -368,7 +380,10 @@ const UID_CONFLICTS: [&str; 18] = [
     "flagged",
     "unflagged",
     "answered",
+    "unanswered",
     "draft",
+    "message_id",
+    "thread",
 ];
 
 #[derive(Parser)]
@@ -561,7 +576,10 @@ impl FilterArgs {
             flagged: self.flagged,
             unflagged: self.unflagged,
             answered: self.answered,
+            unanswered: self.unanswered,
             draft: self.draft,
+            message_id: self.message_id.clone(),
+            thread: self.thread.clone(),
             limit,
             client_order: false,
         }
@@ -1739,6 +1757,11 @@ fn count_rows_for_account(
     let criteria = args.filter.to_criteria(None, default_folder);
     let query = search::build_query(&criteria)?;
     search::ensure_query_supported(session, &query)?;
+    let exact_message_id = criteria
+        .message_id
+        .as_deref()
+        .map(|value| search::normalize_message_id_filter(value, "message-id"))
+        .transpose()?;
 
     if criteria.all_folders {
         let folder_names = search::searchable_mailboxes(session)?;
@@ -1760,6 +1783,25 @@ fn count_rows_for_account(
             };
             match mailbox.uid_search(&query) {
                 Ok(uids) => {
+                    let uids = if let Some(ref expected) = exact_message_id {
+                        match search::filter_exact_message_id_uids(
+                            &mut mailbox,
+                            folder.as_str(),
+                            &uids,
+                            expected,
+                        ) {
+                            Ok(filtered) => filtered,
+                            Err(e) => {
+                                eprintln!(
+                                    "Warning: search failed in '{safe_folder}': {}",
+                                    display::sanitize_terminal_field(&format!("{e:#}"))
+                                );
+                                continue;
+                            }
+                        }
+                    } else {
+                        uids
+                    };
                     let count = uids.len();
                     if count > 0 {
                         let new = if mailbox.has_capability("X-GM-EXT-1") {
@@ -1799,6 +1841,11 @@ fn count_rows_for_account(
             .with_context(|| format!("Failed to examine '{safe_folder}'"))?;
 
         let uids = mailbox.uid_search(&query).context("IMAP SEARCH failed")?;
+        let uids = if let Some(ref expected) = exact_message_id {
+            search::filter_exact_message_id_uids(&mut mailbox, folder.as_str(), &uids, expected)?
+        } else {
+            uids
+        };
         Ok(vec![CountRow {
             account: account.name.clone(),
             folder: Some(folder.into_inner()),
@@ -3211,6 +3258,16 @@ mod tests {
             ],
             vec!["slashmail", "reply", "4", "--folder", "INBOX\x00"],
             vec!["slashmail", "attachments", "4", "--folder", "INBOX\x07"],
+            vec!["slashmail", "search", "--message-id", ""],
+            vec!["slashmail", "search", "--message-id", "<>"],
+            vec!["slashmail", "search", "--message-id", "<unclosed"],
+            vec!["slashmail", "search", "--message-id", "a b@c"],
+            vec!["slashmail", "search", "--message-id", "id\r\n"],
+            vec!["slashmail", "search", "--thread", ""],
+            vec!["slashmail", "search", "--thread", "<>"],
+            vec!["slashmail", "search", "--thread", "<<a@b>>"],
+            vec!["slashmail", "search", "--thread", "a b@c"],
+            vec!["slashmail", "count", "--thread", "id\0"],
         ] {
             let cli = Cli::try_parse_from(&args).unwrap();
             let err = validate_cli_usage(&cli).unwrap_err();
@@ -3295,7 +3352,7 @@ mod tests {
             assert!(Cli::try_parse_from(&zero).is_err(), "{zero:?}");
 
             // --uid conflicts at parse time with --all-folders, --limit/-n, and every FilterArgs flag.
-            let conflicting: [&[&str]; 19] = [
+            let conflicting: [&[&str]; 22] = [
                 &["--all-folders"],
                 &["--limit", "1"],
                 &["-n", "1"],
@@ -3314,7 +3371,10 @@ mod tests {
                 &["--flagged"],
                 &["--unflagged"],
                 &["--answered"],
+                &["--unanswered"],
                 &["--draft"],
+                &["--message-id", "a@b.com"],
+                &["--thread", "a@b.com"],
             ];
             for extra in conflicting {
                 let mut bad: Vec<&str> = base.to_vec();
@@ -3326,6 +3386,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn answered_and_unanswered_conflict_at_parse_time() {
+        assert!(Cli::try_parse_from(["slashmail", "search", "--unanswered"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["slashmail", "search", "--answered", "--unanswered"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["slashmail", "count", "--answered", "--unanswered"]).is_err());
     }
 
     #[test]

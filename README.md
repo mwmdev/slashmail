@@ -62,7 +62,7 @@ Commands:
   move         Search + move matching messages to a folder
   export       Search + export matching messages as .eml files
   mark         Search + set/unset flags on matching messages
-  count        Count matching messages (no header or body fetch)
+  count        Count matching messages (no body fetch)
   quota        Show mailbox quota usage
   status       Show per-folder message statistics
   completions  Generate shell completions
@@ -268,7 +268,8 @@ selected folder (`--folder`, defaulting to configured `default_folder` or
 time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags
 (`--subject`, `--from`, `--to`, `--cc`, `--body`, `--text`, `--seen`,
 `--unseen`, `--since`, `--before`, `--larger`, `--smaller`, `--flagged`,
-`--unflagged`, `--answered`, `--draft`), and `--all-accounts` remains
+`--unflagged`, `--answered`, `--unanswered`, `--draft`, `--message-id`,
+`--thread`), and `--all-accounts` remains
 unsupported on these commands. If any requested UID is not found in the
 selected folder, the command aborts (exit `1`) before prompting, mutating, or
 writing files (including under `--dry-run`).
@@ -303,8 +304,11 @@ account is used (omitted for direct/legacy connections). `from`, `subject`, and
 
 ```bash
 # Messages you have not answered yet
-slashmail search --since 7d --json |
-  jq '.[] | select(.answered | not) | {uid, subject, message_id}'
+slashmail search --since 7d --unanswered --json |
+  jq '.[] | {uid, subject, message_id}'
+
+# All messages in a thread across folders (pass the thread root Message-ID)
+slashmail search --all-folders --thread '<root@example.com>' --json
 ```
 
 - `count --json` returns:
@@ -337,7 +341,10 @@ Search, read, count, and bulk message commands share these filter options:
     --flagged            Only flagged/starred messages
     --unflagged          Only unflagged messages
     --answered           Only replied-to messages
+    --unanswered         Only unanswered messages
     --draft              Only draft messages
+    --message-id <ID>    Exact Message-ID header match (bare or <angle-bracketed>)
+    --thread <ID>        Messages in a thread matching ID in Message-ID, In-Reply-To, or References
 ```
 
 `search`, `read` (defaults `-n` to `1`), `delete`, `move`, `export`, and `mark` also accept `-n, --limit <N>` to cap the number of messages acted on or returned. `count` does not accept `-n`/`--limit`.
@@ -444,7 +451,7 @@ slashmail mark -u user@example.com --from "notifications" --read
 # Flag important messages
 slashmail mark -u user@example.com --subject "urgent" --set-flagged
 
-# Count matching messages (fast, no header or body fetch)
+# Count matching messages (fast, no body fetch)
 slashmail count -u user@example.com --from "newsletter"
 
 # Show folder statistics
@@ -553,7 +560,7 @@ Other IMAP4rev1 servers should work. `delete` and `move` need `MOVE` or `UIDPLUS
 - All filtering runs server-side via IMAP SEARCH
 - Uses IMAP SORT extension (RFC 5256) when available for a single folder. Otherwise, and for every folder of `--all-folders` and every account of `--all-accounts`, slashmail orders by the Date header, but never later than one day after a message arrived, so a wrong or forged future date cannot keep a message at the top
 - `--limit` keeps header fetches small. With SORT, a single-folder search is truncated before fetching. Otherwise (no SORT, as on Gmail and Proton Bridge, and each folder or account being merged), a large search is first narrowed to recently arrived messages with `SINCE`, and every match is fetched only when those hold too few. The result is the same as fetching everything
-- `search`, `delete`, `move`, `mark` only fetch headers and size -- never full messages; `count` fetches neither (only message IDs with `--all-folders` on Gmail)
+- `search`, `delete`, `move`, `mark` only fetch headers and size -- never full messages; `count` fetches neither (only message IDs with `--all-folders` on Gmail, or `Message-ID` headers with `--message-id`)
 - `export` fetches full message bodies via `BODY.PEEK[]`
 - Uses `BODY.PEEK` to avoid marking messages as read, and opens folders read-only (`EXAMINE`) for `search`, `read`, `count`, `export`, and `--dry-run`, so they do not clear the `\Recent` flag
 - UID sets are compressed into ranges and chunked to stay within IMAP command length limits
@@ -564,7 +571,7 @@ Other IMAP4rev1 servers should work. `delete` and `move` need `MOVE` or `UIDPLUS
 
 - `0` — Success
 - `1` — Error (connection failure, invalid credentials, refused operation, etc.)
-- `2` — Invalid command-line usage (invalid flags, unsupported `--all-accounts`, invalid `--since`/`--before`/`--larger`/`--smaller`, empty text filters, or invalid folder names — validated before loading config or connecting)
+- `2` — Invalid command-line usage (invalid flags, unsupported `--all-accounts`, invalid `--since`/`--before`/`--larger`/`--smaller`, malformed `--message-id`/`--thread`, empty text filters, or invalid folder names — validated before loading config or connecting)
 
 All errors print to stderr. Combine `--yes` with cron or scripts for unattended operation.
 

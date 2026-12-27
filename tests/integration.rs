@@ -163,7 +163,10 @@ fn default_criteria(folder: &str) -> SearchCriteria {
         flagged: false,
         unflagged: false,
         answered: false,
+        unanswered: false,
         draft: false,
+        message_id: None,
+        thread: None,
         limit: None,
         client_order: false,
     }
@@ -2170,6 +2173,159 @@ fn search_by_answered() {
     let results = search::search(&mut session, &mut criteria).unwrap();
 
     assert_eq!(results.len(), 1, "Only the answered message should match");
+
+    session.logout().unwrap();
+}
+
+#[test]
+fn search_by_unanswered() {
+    let user = unique_user();
+    send_email(&user, "Answered msg", "body");
+    send_email(&user, "Unanswered msg", "body");
+    wait_for_delivery(&user, 2);
+
+    let mut session = imap_connect(&user);
+
+    let mut all_uids: Vec<u32> = session
+        .test_select_and_search_all("INBOX")
+        .unwrap()
+        .into_iter()
+        .collect();
+    all_uids.sort();
+    session
+        .test_select_and_store_flags(
+            "INBOX",
+            &all_uids[0].to_string(),
+            "+FLAGS.SILENT (\\Answered)",
+        )
+        .unwrap();
+
+    let mut criteria = default_criteria("INBOX");
+    criteria.unanswered = true;
+    let results = search::search(&mut session, &mut criteria).unwrap();
+
+    assert_eq!(results.len(), 1, "Only the unanswered message should match");
+    assert_eq!(results[0].uid, all_uids[1]);
+
+    session.logout().unwrap();
+}
+
+#[test]
+fn search_by_message_id_and_thread_across_folders() {
+    let user = unique_user();
+    let to_addr: lettre::message::Mailbox = user_email(&user).parse().unwrap();
+    let from_addr: lettre::message::Mailbox = "sender@localhost".parse().unwrap();
+    let root_id = format!("<root-{user}@localhost>");
+    let reply1_id = format!("<reply1-{user}@localhost>");
+    let reply2_id = format!("<reply2-{user}@localhost>");
+    let other_id = format!("<other-{user}@localhost>");
+
+    let root_msg = Message::builder()
+        .from(from_addr.clone())
+        .to(to_addr.clone())
+        .subject("Thread root")
+        .message_id(Some(root_id.clone()))
+        .header(ContentType::TEXT_PLAIN)
+        .body("Root body".to_string())
+        .unwrap();
+    let reply1_msg = Message::builder()
+        .from(from_addr.clone())
+        .to(to_addr.clone())
+        .subject("Re: Thread root")
+        .message_id(Some(reply1_id.clone()))
+        .in_reply_to(root_id.clone())
+        .header(ContentType::TEXT_PLAIN)
+        .body("First reply".to_string())
+        .unwrap();
+    let reply2_msg = Message::builder()
+        .from(from_addr.clone())
+        .to(to_addr.clone())
+        .subject("Re: Thread root")
+        .message_id(Some(reply2_id.clone()))
+        .in_reply_to(reply1_id.clone())
+        .references(format!("{root_id} {reply1_id}"))
+        .header(ContentType::TEXT_PLAIN)
+        .body("Second reply".to_string())
+        .unwrap();
+    let other_msg = Message::builder()
+        .from(from_addr)
+        .to(to_addr)
+        .subject("Unrelated")
+        .message_id(Some(other_id.clone()))
+        .header(ContentType::TEXT_PLAIN)
+        .body("Unrelated body".to_string())
+        .unwrap();
+
+    let mut session = imap_connect(&user);
+    session.test_create_mailbox("Sent").unwrap();
+    append_raw(&mut session, "INBOX", &root_msg.formatted());
+    append_raw(&mut session, "Sent", &reply1_msg.formatted());
+    append_raw(&mut session, "INBOX", &reply2_msg.formatted());
+    append_raw(&mut session, "INBOX", &other_msg.formatted());
+
+    // Mark root \Answered so --unanswered filters it out.
+    let mut criteria = default_criteria("INBOX");
+    criteria.message_id = Some(root_id.trim_matches(['<', '>']).to_string());
+    let found_bare = search::search(&mut session, &mut criteria).unwrap();
+    assert_eq!(found_bare.len(), 1);
+    assert_eq!(found_bare[0].message_id.as_deref(), Some(root_id.as_str()));
+
+    session
+        .test_select_and_store_flags(
+            "INBOX",
+            &found_bare[0].uid.to_string(),
+            "+FLAGS.SILENT (\\Answered)",
+        )
+        .unwrap();
+
+    // Bracketed --message-id returns the exact match.
+    let mut criteria = default_criteria("INBOX");
+    criteria.message_id = Some(reply2_id.clone());
+    let found_bracketed = search::search(&mut session, &mut criteria).unwrap();
+    assert_eq!(found_bracketed.len(), 1);
+    assert_eq!(
+        found_bracketed[0].message_id.as_deref(),
+        Some(reply2_id.as_str())
+    );
+
+    // Single-folder --thread <root> in INBOX returns root + reply2.
+    let mut criteria = default_criteria("INBOX");
+    criteria.thread = Some(root_id.clone());
+    let inbox_thread = search::search(&mut session, &mut criteria).unwrap();
+    let mut inbox_ids: Vec<&str> = inbox_thread
+        .iter()
+        .filter_map(|m| m.message_id.as_deref())
+        .collect();
+    inbox_ids.sort_unstable();
+    assert_eq!(inbox_ids, vec![reply2_id.as_str(), root_id.as_str()]);
+
+    // --all-folders --thread <root> returns all 3 messages across INBOX and Sent.
+    let mut criteria = default_criteria("INBOX");
+    criteria.all_folders = true;
+    criteria.thread = Some(root_id.trim_matches(['<', '>']).to_string());
+    let full_thread = search::search(&mut session, &mut criteria).unwrap();
+    let mut full_ids: Vec<&str> = full_thread
+        .iter()
+        .filter_map(|m| m.message_id.as_deref())
+        .collect();
+    full_ids.sort_unstable();
+    assert_eq!(
+        full_ids,
+        vec![reply1_id.as_str(), reply2_id.as_str(), root_id.as_str()]
+    );
+
+    // --all-folders --thread <root> --unanswered excludes root and keeps reply1 + reply2.
+    let mut criteria = default_criteria("INBOX");
+    criteria.all_folders = true;
+    criteria.thread = Some(root_id.clone());
+    criteria.unanswered = true;
+    let unanswered_thread = search::search(&mut session, &mut criteria).unwrap();
+    let mut unanswered_ids: Vec<&str> = unanswered_thread
+        .iter()
+        .filter_map(|m| m.message_id.as_deref())
+        .collect();
+    unanswered_ids.sort_unstable();
+    assert_eq!(unanswered_ids, vec![reply1_id.as_str(), reply2_id.as_str()]);
 
     session.logout().unwrap();
 }

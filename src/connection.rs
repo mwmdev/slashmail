@@ -22,6 +22,9 @@ const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const LITERAL_MINUS_MAX: usize = 4096;
 
+/// `(uid, raw_header_bytes)` returned by [`VerifiedReadMailbox::fetch_message_id_headers`].
+pub type MessageIdHeader = (u32, Vec<u8>);
+
 struct TransportState<S> {
     stream: S,
     read_buf: Vec<u8>,
@@ -708,6 +711,43 @@ impl VerifiedReadMailbox<'_> {
                 flagged: has_system_flag(flags, Flag::Flagged, "\\Flagged"),
                 arrival: fetch.internal_date().map(|date| date.timestamp()),
             });
+        }
+        Ok((headers, had_invalid_uid))
+    }
+
+    /// Fetch only `Message-ID` header bytes for `uid_set` using `BODY.PEEK`,
+    /// dropping unsolicited `FETCH` responses for unrequested UIDs or responses
+    /// without header data.
+    ///
+    /// Returns `(headers, had_invalid_uid)` where `had_invalid_uid` indicates
+    /// whether any response carried a missing or zero UID.
+    pub fn fetch_message_id_headers(
+        &mut self,
+        uid_set: &str,
+        requested: &HashSet<u32>,
+    ) -> Result<(Vec<MessageIdHeader>, bool)> {
+        let fetches = self
+            .session
+            .uid_fetch(uid_set, "(UID BODY.PEEK[HEADER.FIELDS (Message-ID)])")
+            .context("IMAP FETCH failed")?;
+
+        let mut headers = Vec::new();
+        let mut had_invalid_uid = false;
+        for fetch in fetches.iter() {
+            let uid = match fetch.uid {
+                Some(u) if u > 0 => u,
+                _ => {
+                    had_invalid_uid = true;
+                    continue;
+                }
+            };
+            if !requested.contains(&uid) {
+                continue;
+            }
+            let Some(header_bytes) = fetch.header() else {
+                continue;
+            };
+            headers.push((uid, header_bytes.to_vec()));
         }
         Ok((headers, had_invalid_uid))
     }
@@ -2264,6 +2304,96 @@ mod tests {
 
         assert_eq!(mailbox.existing_uids("5").unwrap(), vec![5]);
         assert_eq!(mailbox.existing_uids("10:12,20").unwrap(), vec![10, 12, 20]);
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_message_id_headers_requests_only_message_id_and_tracks_invalid_uids() {
+        let inbox = ListedMailbox::from_listed("INBOX".into()).unwrap();
+        let hdr = b"Message-ID: <abc@example.com>\r\n\r\n";
+
+        let (mut session, server) = scripted_session(move |reader, stream| {
+            let examine = read_command(reader);
+            assert!(examine.contains("EXAMINE "), "{examine}");
+            writeln!(
+                stream,
+                "* 3 EXISTS\r\n* OK [UIDVALIDITY 1]\r\n{} OK [READ-ONLY] examine\r",
+                command_tag(&examine)
+            )
+            .unwrap();
+
+            // Fetch 1: UID 0 (invalid) + unrequested UID 99 + requested UID 5.
+            let fetch1 = read_command(reader);
+            assert!(
+                fetch1.contains("(UID BODY.PEEK[HEADER.FIELDS (Message-ID)])"),
+                "{fetch1}"
+            );
+            assert!(!fetch1.contains("Subject"), "{fetch1}");
+            assert!(!fetch1.contains("RFC822.SIZE"), "{fetch1}");
+            assert!(!fetch1.contains("FLAGS"), "{fetch1}");
+            for (seq, uid_attr) in [(1, "UID 0 "), (2, "UID 99 "), (3, "UID 5 ")] {
+                write!(
+                    stream,
+                    "* {seq} FETCH ({uid_attr}BODY[HEADER.FIELDS (Message-ID)] {{{len}}}\r\n",
+                    len = hdr.len()
+                )
+                .unwrap();
+                stream.write_all(hdr).unwrap();
+                write!(stream, ")\r\n").unwrap();
+            }
+            writeln!(stream, "{} OK fetched\r", command_tag(&fetch1)).unwrap();
+
+            // Fetch 2: missing UID attribute (independent of UID 0) + requested UID 5.
+            let fetch2 = read_command(reader);
+            assert!(
+                fetch2.contains("(UID BODY.PEEK[HEADER.FIELDS (Message-ID)])"),
+                "{fetch2}"
+            );
+            for (seq, uid_attr) in [(1, ""), (2, "UID 5 ")] {
+                write!(
+                    stream,
+                    "* {seq} FETCH ({uid_attr}BODY[HEADER.FIELDS (Message-ID)] {{{len}}}\r\n",
+                    len = hdr.len()
+                )
+                .unwrap();
+                stream.write_all(hdr).unwrap();
+                write!(stream, ")\r\n").unwrap();
+            }
+            writeln!(stream, "{} OK fetched\r", command_tag(&fetch2)).unwrap();
+
+            // Fetch 3: only valid requested UID 5 and unrequested UID 99.
+            let fetch3 = read_command(reader);
+            for (seq, uid_attr) in [(1, "UID 99 "), (2, "UID 5 ")] {
+                write!(
+                    stream,
+                    "* {seq} FETCH ({uid_attr}BODY[HEADER.FIELDS (Message-ID)] {{{len}}}\r\n",
+                    len = hdr.len()
+                )
+                .unwrap();
+                stream.write_all(hdr).unwrap();
+                write!(stream, ")\r\n").unwrap();
+            }
+            writeln!(stream, "{} OK fetched\r", command_tag(&fetch3)).unwrap();
+        });
+
+        let mut mailbox = session.examine_listed(&inbox).unwrap();
+        let requested = HashSet::from([5]);
+
+        let (headers, had_invalid_uid) = mailbox.fetch_message_id_headers("5", &requested).unwrap();
+        assert!(had_invalid_uid, "UID 0 must set had_invalid_uid");
+        assert_eq!(headers, vec![(5, hdr.to_vec())]);
+
+        let (headers, had_invalid_uid) = mailbox.fetch_message_id_headers("5", &requested).unwrap();
+        assert!(had_invalid_uid, "missing UID must set had_invalid_uid");
+        assert_eq!(headers, vec![(5, hdr.to_vec())]);
+
+        let (headers, had_invalid_uid) = mailbox.fetch_message_id_headers("5", &requested).unwrap();
+        assert!(
+            !had_invalid_uid,
+            "unrequested UID 99 must not set had_invalid_uid"
+        );
+        assert_eq!(headers, vec![(5, hdr.to_vec())]);
 
         server.join().unwrap();
     }
