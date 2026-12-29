@@ -4268,3 +4268,151 @@ fn message_id_filter_verifies_exact_match_before_limit_count_and_delete() {
     remaining.sort_unstable();
     assert_eq!(remaining, vec![2, 3, 4, 5, 6]);
 }
+
+#[test]
+fn read_repeatable_uid_preserves_caller_order_in_one_session_without_marking_seen() {
+    let m5 = dated_message(5, "First requested", "Mon, 1 Apr 2026 10:00:00 +0000");
+    let m8 = dated_message(8, "Third requested", "Mon, 1 Apr 2026 12:00:00 +0000");
+    let m12 = dated_message(12, "Second requested", "Mon, 1 Apr 2026 11:00:00 +0000");
+    let m9 = dated_message(9, "Unrequested", "Mon, 1 Apr 2026 13:00:00 +0000");
+
+    for caps in ["IMAP4rev1 SORT", "IMAP4rev1"] {
+        let state = State::new(caps).mailbox(
+            "INBOX",
+            &[Some(10)],
+            &[m5.clone(), m8.clone(), m12.clone(), m9.clone()],
+        );
+        let (output, server) = run(
+            state,
+            &[
+                "read", "--uid", "5", "--uid", "12", "--uid", "5", "--uid", "8", "--json",
+            ],
+        );
+        assert_success(&output);
+        let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+        let uids: Vec<u64> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uid"].as_u64().unwrap())
+            .collect();
+        assert_eq!(uids, vec![5, 12, 8], "{caps}");
+        assert_eq!(
+            server
+                .commands
+                .iter()
+                .filter(|c| c.starts_with("LOGIN "))
+                .count(),
+            1,
+            "{caps}: {:?}",
+            server.commands
+        );
+        assert!(
+            server.commands.iter().any(|c| c.starts_with("EXAMINE ")),
+            "{caps}: {:?}",
+            server.commands
+        );
+        assert!(
+            server.commands.iter().any(|c| c.contains("BODY.PEEK[]")),
+            "{caps}: {:?}",
+            server.commands
+        );
+        for uid in [5, 12, 8] {
+            assert!(!server.flags("INBOX", uid).0, "UID {uid} must stay unseen");
+        }
+
+        // Text output preserves the same first-seen caller order.
+        let state = State::new(caps).mailbox(
+            "INBOX",
+            &[Some(10)],
+            &[m5.clone(), m8.clone(), m12.clone(), m9.clone()],
+        );
+        let (output, _) = run(
+            state,
+            &[
+                "read", "--uid", "5", "--uid", "12", "--uid", "5", "--uid", "8",
+            ],
+        );
+        assert_success(&output);
+        let text = stdout(&output);
+        let p5 = text.find("First requested").unwrap();
+        let p12 = text.find("Second requested").unwrap();
+        let p8 = text.find("Third requested").unwrap();
+        assert!(p5 < p12 && p12 < p8, "{caps}: {text}");
+        assert!(!text.contains("Unrequested"), "{caps}: {text}");
+    }
+}
+
+#[test]
+fn read_repeatable_uid_aborts_before_body_fetch_on_missing_uid_and_conflicts_exit_2() {
+    let m5 = message(5, "Present");
+    for args in [
+        vec!["read", "--uid", "5", "--uid", "999"],
+        vec!["read", "--uid", "5", "--uid", "999", "--json"],
+    ] {
+        let state =
+            State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], std::slice::from_ref(&m5));
+        let (output, server) = run(state, &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            stderr(&output).contains("UID(s) 999 not found in 'INBOX'"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            !server.commands.iter().any(|c| c.contains("BODY.PEEK[]")),
+            "{args:?}: {:?}",
+            server.commands
+        );
+    }
+
+    for args in [
+        vec!["read", "--uid", "0"],
+        vec!["read", "--uid", "5", "--all-folders"],
+        vec!["read", "--uid", "5", "--limit", "1"],
+        vec!["read", "--uid", "5", "-n", "1"],
+        vec!["read", "--uid", "5", "--from", "a@b.com"],
+        vec!["read", "--uid", "5", "--thread", "a@b.com"],
+        vec!["read", "--uid", "5", "--unanswered"],
+        vec!["--all-accounts", "read", "--uid", "5"],
+    ] {
+        let state =
+            State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], std::slice::from_ref(&m5));
+        let (output, server) = run(state, &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            server.commands.is_empty(),
+            "{args:?}: {:?}",
+            server.commands
+        );
+    }
+}
+
+#[test]
+fn read_repeatable_uid_aborts_when_message_vanishes_before_body_fetch() {
+    let m5 = message(5, "Still here");
+    let m8 = message(8, "Vanished");
+    for args in [
+        vec!["read", "--uid", "5", "--uid", "8"],
+        vec!["read", "--uid", "5", "--uid", "8", "--json"],
+    ] {
+        let mut state =
+            State::new("IMAP4rev1").mailbox("INBOX", &[Some(10)], &[m5.clone(), m8.clone()]);
+        // UID 8 is present on the 1st EXAMINE (header search) and expunged before the 2nd (body fetch).
+        state.mailboxes[0].vanish.push((2, 8));
+        let (output, server) = run(state, &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(
+            stderr(&output).contains("Could not fetch body for UID(s) 8 in 'INBOX'"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            server.commands.iter().any(|c| c.contains("BODY.PEEK[]")),
+            "{args:?}: {:?}",
+            server.commands
+        );
+    }
+}

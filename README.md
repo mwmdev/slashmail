@@ -253,30 +253,27 @@ not extracted.
 
 ### Targeting messages by UID
 
-`read --uid <UID>` displays one exact message from the selected folder instead
-of the newest filter match (and cannot be combined with `--limit`). The folder
-is `--folder`, or else the account's configured `default_folder` (INBOX if
-unset); UIDs are only unique within one folder, so pass `--folder` explicitly
-when reusing a UID from `search`. It fails when no message with that UID exists
-and cannot be combined with `--all-folders` or `--all-accounts`. Like every
-read, it does not mark the message as seen.
-
-`delete`, `move`, `mark`, and `export` accept repeatable `--uid <UID>`
-(positive integer, e.g. `--uid 101 --uid 102`) to act on exact messages in the
+`read`, `delete`, `move`, `mark`, and `export` accept repeatable `--uid <UID>`
+(positive integer, e.g. `--uid 101 --uid 102`) to target exact messages in the
 selected folder (`--folder`, defaulting to configured `default_folder` or
-`INBOX`). Duplicate `--uid` values are deduplicated. `--uid` conflicts at parse
-time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags
-(`--subject`, `--from`, `--to`, `--cc`, `--body`, `--text`, `--seen`,
-`--unseen`, `--since`, `--before`, `--larger`, `--smaller`, `--flagged`,
-`--unflagged`, `--answered`, `--unanswered`, `--draft`, `--message-id`,
-`--thread`), and `--all-accounts` remains
-unsupported on these commands. If any requested UID is not found in the
-selected folder, the command aborts (exit `1`) before prompting, mutating, or
-writing files (including under `--dry-run`).
+`INBOX`; UIDs are only unique within one folder, so pass `--folder` explicitly
+when reusing UIDs from `search`). Duplicate `--uid` values are deduplicated.
+`--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and
+all search filter flags (`--subject`, `--from`, `--to`, `--cc`, `--body`,
+`--text`, `--seen`, `--unseen`, `--since`, `--before`, `--larger`, `--smaller`,
+`--flagged`, `--unflagged`, `--answered`, `--unanswered`, `--draft`,
+`--message-id`, `--thread`), and `--all-accounts` is rejected when `--uid` is
+used. If any requested UID is not found in the selected folder, the command
+aborts (exit `1`) before fetching bodies, prompting, mutating, or writing files
+(including under `--dry-run`).
+
+`read --uid` reads all requested messages in one IMAP session, preserves
+first-seen caller `--uid` order in both terminal and `--json` output, and
+never marks messages as seen.
 
 ```bash
 slashmail read --account work --folder INBOX --uid 1842
-slashmail read --account work --folder INBOX --uid 1842 --json
+slashmail read --account work --folder INBOX --uid 1842 --uid 1849 --json
 
 # Act on exact UIDs returned by `search --json` or `read --uid`
 slashmail move --account work --folder INBOX --uid 101 --uid 102 --dest Archive --dry-run

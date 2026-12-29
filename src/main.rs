@@ -352,16 +352,20 @@ struct ReadArgs {
     #[arg(short = 'n', long)]
     limit: Option<usize>,
 
-    /// Read the message with this UID in the selected folder
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with_all = ["all_folders", "limit"])]
-    uid: Option<u32>,
+    /// Target message UID in the selected folder (repeat once per UID)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = UID_CONFLICTS
+    )]
+    uid: Vec<u32>,
 
     /// Output as JSON
     #[arg(long)]
     json: bool,
 }
 
-/// Argument IDs that conflict with `--uid` on `delete`, `move`, `mark`, and `export`.
+/// Argument IDs that conflict with `--uid` on `read`, `delete`, `move`, `mark`, and `export`.
 const UID_CONFLICTS: [&str; 21] = [
     "all_folders",
     "limit",
@@ -1237,7 +1241,7 @@ fn search_accounts(
 
 fn command_supports_all_accounts(command: &Commands) -> bool {
     match command {
-        Commands::Read(args) => args.uid.is_none(),
+        Commands::Read(args) => args.uid.is_empty(),
         Commands::Search(_) | Commands::Count(_) | Commands::Quota(_) | Commands::Status(_) => true,
         _ => false,
     }
@@ -1248,7 +1252,7 @@ fn reject_all_accounts_if_unsupported(cli: &Cli) -> Result<()> {
         return Ok(());
     }
     if matches!(&cli.command, Commands::Read(_)) {
-        bail!("read --uid selects one message in one account; use --account <NAME> instead of --all-accounts");
+        bail!("read --uid selects messages in one account; use --account <NAME> instead of --all-accounts");
     }
     bail!(
         "--all-accounts is only supported for search, read, count, status, and quota; use --account <NAME> for this command"
@@ -2036,8 +2040,70 @@ fn cmd_search_accounts(accounts: &[config::ResolvedAccount], args: &SearchArgs) 
     Ok(())
 }
 
+/// Return `items` in first-seen `requested_uids` order, deduplicating repeats.
+fn order_by_uids<T>(items: Vec<T>, requested_uids: &[u32], uid_of: impl Fn(&T) -> u32) -> Vec<T> {
+    let mut by_uid: std::collections::HashMap<u32, T> = items
+        .into_iter()
+        .map(|item| (uid_of(&item), item))
+        .collect();
+    let mut ordered = Vec::with_capacity(by_uid.len());
+    for &uid in requested_uids {
+        if let Some(item) = by_uid.remove(&uid) {
+            ordered.push(item);
+        }
+    }
+    ordered
+}
+
+/// Return `messages` in first-seen `requested_uids` order, deduplicating repeats.
+fn order_messages_by_uids(
+    messages: Vec<display::MessageRow>,
+    requested_uids: &[u32],
+) -> Vec<display::MessageRow> {
+    order_by_uids(messages, requested_uids, |message| message.uid)
+}
+
+/// Verify that every explicitly requested UID has a fetched body in `folder`.
+fn ensure_all_uid_bodies_fetched(
+    requested: &[u32],
+    fetched: &std::collections::HashMap<(String, u32), Vec<u8>>,
+    folder: &str,
+) -> Result<()> {
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let fetched_uids: std::collections::HashSet<u32> = fetched
+        .iter()
+        .filter(|((fetched_folder, _), _)| fetched_folder == folder)
+        .map(|((_, uid), _)| *uid)
+        .collect();
+    let mut missing: Vec<u32> = requested
+        .iter()
+        .copied()
+        .filter(|uid| !fetched_uids.contains(uid))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if !missing.is_empty() {
+        let list = missing
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "Could not fetch body for UID(s) {list} in '{}'",
+            display::sanitize_folder_name(folder)
+        );
+    }
+    Ok(())
+}
+
 fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> Result<()> {
-    let limit = args.limit.or(Some(1));
+    let limit = if args.uid.is_empty() {
+        args.limit.or(Some(1))
+    } else {
+        None
+    };
     let mut messages = Vec::new();
     let mut defaults = read::DefaultFolderMap::new();
     let mut bodies = read::MessageBodyMap::new();
@@ -2045,21 +2111,15 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
     for account in accounts {
         let (mut account_messages, fetched, folder) = with_account_session(account, |session| {
             let mut criteria = args.filter.to_criteria(limit, &account.default_folder);
-            if let Some(uid) = args.uid {
-                criteria.uids = vec![uid];
-            }
+            criteria.uids = args.uid.clone();
             criteria.client_order = accounts.len() > 1;
 
             let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
             let mut account_messages = search::search(session, &mut criteria)?;
             sp.finish();
-            if let Some(uid) = args.uid {
-                if account_messages.is_empty() {
-                    bail!(
-                        "No message with UID {uid} matches in '{}'",
-                        display::sanitize_folder_name(&criteria.folder)
-                    );
-                }
+            search::ensure_all_uids_present(&criteria.uids, &account_messages, &criteria.folder)?;
+            if !args.uid.is_empty() {
+                account_messages = order_messages_by_uids(account_messages, &args.uid);
             }
 
             tag_messages(&mut account_messages, account);
@@ -2067,6 +2127,7 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
             let sp = display::spinner(&format!("Fetching from {}...", safe_label(account)));
             let fetched = read::fetch_message_bodies(session, &account_messages, &criteria.folder)?;
             sp.finish();
+            ensure_all_uid_bodies_fetched(&criteria.uids, &fetched, &criteria.folder)?;
 
             Ok((account_messages, fetched, criteria.folder))
         })?;
@@ -3079,26 +3140,59 @@ mod tests {
 
     #[test]
     fn read_uid_selects_one_folder_in_one_account() {
-        let cli =
-            Cli::try_parse_from(["slashmail", "read", "--uid", "42", "-f", "Archive"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "slashmail",
+            "read",
+            "--uid",
+            "42",
+            "--uid",
+            "7",
+            "-f",
+            "Archive",
+        ])
+        .unwrap();
         let Commands::Read(args) = &cli.command else {
             panic!("expected read command")
         };
-        assert_eq!(args.uid, Some(42));
+        assert_eq!(args.uid, vec![42, 7]);
         assert!(reject_all_accounts_if_unsupported(&cli).is_ok());
-
-        assert!(Cli::try_parse_from(["slashmail", "read", "--uid", "0"]).is_err());
-        assert!(
-            Cli::try_parse_from(["slashmail", "read", "--uid", "42", "--all-folders"]).is_err()
-        );
-        assert!(Cli::try_parse_from(["slashmail", "read", "--uid", "42", "--limit", "1"]).is_err());
-        assert!(Cli::try_parse_from(["slashmail", "read", "--uid", "42", "-n", "1"]).is_err());
 
         let all =
             Cli::try_parse_from(["slashmail", "--all-accounts", "read", "--uid", "42"]).unwrap();
         assert!(reject_all_accounts_if_unsupported(&all).is_err());
         let all = Cli::try_parse_from(["slashmail", "--all-accounts", "read"]).unwrap();
         assert!(reject_all_accounts_if_unsupported(&all).is_ok());
+    }
+
+    #[test]
+    fn order_by_uids_preserves_first_seen_order_and_deduplicates() {
+        let ordered = order_by_uids(vec![12, 8, 5], &[5, 12, 5, 8], |&uid| uid);
+        assert_eq!(ordered, vec![5, 12, 8]);
+    }
+
+    #[test]
+    fn ensure_all_uid_bodies_fetched_reports_sorted_deduplicated_missing_uids() {
+        let mut fetched = std::collections::HashMap::new();
+        fetched.insert(("INBOX".to_string(), 5), b"body 5".to_vec());
+        fetched.insert(("Archive".to_string(), 8), b"other folder".to_vec());
+
+        assert!(ensure_all_uid_bodies_fetched(&[], &fetched, "INBOX").is_ok());
+        assert!(ensure_all_uid_bodies_fetched(&[5, 5], &fetched, "INBOX").is_ok());
+
+        let err = ensure_all_uid_bodies_fetched(&[12, 5, 8, 12], &fetched, "INBOX")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Could not fetch body for UID(s) 8, 12 in 'INBOX'");
+
+        let err = ensure_all_uid_bodies_fetched(&[7], &fetched, "Caf&AOk-")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Could not fetch body for UID(s) 7 in 'Café'");
+
+        let err = ensure_all_uid_bodies_fetched(&[7], &fetched, "Bad\x1b[31mName")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Could not fetch body for UID(s) 7 in 'BadName'");
     }
 
     #[test]
@@ -3314,19 +3408,24 @@ mod tests {
 
     #[test]
     fn bulk_commands_accept_repeatable_uid_with_folder_and_reject_zero_or_conflicts() {
-        let bases: [&[&str]; 4] = [
+        let bases: [&[&str]; 5] = [
+            &["slashmail", "read"],
             &["slashmail", "delete"],
             &["slashmail", "move", "--dest", "Archive"],
             &["slashmail", "mark", "--read"],
             &["slashmail", "export"],
         ];
 
-        // Repeatable --uid with --folder parses cleanly on all four commands.
+        // Repeatable --uid with --folder parses cleanly on all five commands.
         for base in bases {
             let mut argv: Vec<&str> = base.to_vec();
             argv.extend(["--uid", "101", "--uid", "102", "-f", "Archive"]);
             let cli = Cli::try_parse_from(&argv).unwrap();
             match cli.command {
+                Commands::Read(args) => {
+                    assert_eq!(args.uid, [101, 102]);
+                    assert_eq!(args.filter.folder.as_deref(), Some("Archive"));
+                }
                 Commands::Delete(args) => {
                     assert_eq!(args.uid, [101, 102]);
                     assert_eq!(args.filter.folder.as_deref(), Some("Archive"));

@@ -2699,7 +2699,8 @@ fn cli_read_uid_json_returns_exact_message_without_marking_seen() {
     let messages = search::search(&mut session, &mut default_criteria("INBOX")).unwrap();
     assert_eq!(messages.len(), 2);
     let uid = messages.iter().map(|message| message.uid).min().unwrap();
-    let missing_uid = messages.iter().map(|message| message.uid).max().unwrap() + 100;
+    let other_uid = messages.iter().map(|message| message.uid).max().unwrap();
+    let missing_uid = other_uid + 100;
     session.logout().unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2735,13 +2736,52 @@ fn cli_read_uid_json_returns_exact_message_without_marking_seen() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains(&format!("No message with UID {missing_uid}")));
+        .contains(&format!("UID(s) {missing_uid} not found")));
+
+    // Repeatable --uid preserves caller order (deduplicated) in JSON and text without marking seen.
+    let mut command = personal_cmd(&owner, tmp.path());
+    command.args([
+        "read",
+        "--json",
+        "--uid",
+        &other_uid.to_string(),
+        "--uid",
+        &uid.to_string(),
+        "--uid",
+        &other_uid.to_string(),
+    ]);
+    let json: serde_json::Value =
+        serde_json::from_str(&assert_cmd_success(command.output().unwrap())).unwrap();
+    let uids: Vec<u64> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["uid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(uids, vec![u64::from(other_uid), u64::from(uid)]);
+
+    let mut command = personal_cmd(&owner, tmp.path());
+    command.args([
+        "read",
+        "--uid",
+        &other_uid.to_string(),
+        "--uid",
+        &uid.to_string(),
+        "--uid",
+        &other_uid.to_string(),
+    ]);
+    let text = assert_cmd_success(command.output().unwrap());
+    let first = text.find("other body").unwrap();
+    let second = text.find("evidence body").unwrap();
+    assert!(first < second, "{text}");
 
     let mut session = imap_connect(&owner);
-    let flags = session
-        .test_select_and_fetch_flags("INBOX", &uid.to_string())
-        .unwrap();
-    assert!(!has_flag(&flags, "\\Seen"));
+    for check_uid in [uid, other_uid] {
+        let flags = session
+            .test_select_and_fetch_flags("INBOX", &check_uid.to_string())
+            .unwrap();
+        assert!(!has_flag(&flags, "\\Seen"));
+    }
     session.logout().unwrap();
 }
 
