@@ -43,10 +43,21 @@ pub struct MoveReceipt {
     pub account: Option<String>,
     pub dry_run: bool,
     pub destination: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub created_destination: bool,
     pub matched: usize,
     pub moved: usize,
     pub vanished: usize,
     pub messages: Vec<ActionMessage>,
+}
+
+pub struct MoveOptions<'a> {
+    pub action: &'a str,
+    pub yes: bool,
+    pub dry_run: bool,
+    pub json: bool,
+    pub create_dest: bool,
+    pub account_name: Option<&'a str>,
 }
 
 pub fn search_and_move(
@@ -91,24 +102,71 @@ pub fn search_and_move_with_receipt(
     json: bool,
     account_name: Option<&str>,
 ) -> Result<Option<MoveReceipt>> {
-    if json && !yes && !dry_run {
+    search_and_move_with_options(
+        session,
+        criteria,
+        dest,
+        MoveOptions {
+            action,
+            yes,
+            dry_run,
+            json,
+            create_dest: false,
+            account_name,
+        },
+    )
+}
+
+pub fn search_and_move_with_options(
+    session: &mut ImapSession,
+    criteria: &mut SearchCriteria,
+    dest: &str,
+    options: MoveOptions<'_>,
+) -> Result<Option<MoveReceipt>> {
+    if options.json && !options.yes && !options.dry_run {
         bail!("--json requires --yes or --dry-run");
     }
 
     session.ensure_safe_move_supported()?;
-    let dest_mailbox =
-        search::lookup_mailbox(session, dest)?.ok_or_else(|| search::missing_folder(dest))?;
-    let safe_dest = sanitize_folder_name(&dest_mailbox.name);
-    if !dest_mailbox.is_selectable() {
-        bail!("Destination folder '{safe_dest}' is not selectable");
-    }
-    let dest = dest_mailbox.to_listed_mailbox()?;
+    let (existing_listed, planned_dest_name, needs_create) = if options.create_dest {
+        let wire_dest = session.wire_create_name(dest)?;
+        match search::lookup_mailbox_for_create(session, dest, &wire_dest)? {
+            Some(dest_mailbox) => {
+                let safe_dest = sanitize_folder_name(&dest_mailbox.name);
+                if !dest_mailbox.is_selectable() {
+                    bail!("Destination folder '{safe_dest}' is not selectable");
+                }
+                let listed = dest_mailbox.to_listed_mailbox()?;
+                let name = listed.as_str().to_string();
+                (Some(listed), name, false)
+            }
+            None => (None, wire_dest, true),
+        }
+    } else {
+        match search::lookup_mailbox(session, dest)? {
+            Some(dest_mailbox) => {
+                let safe_dest = sanitize_folder_name(&dest_mailbox.name);
+                if !dest_mailbox.is_selectable() {
+                    bail!("Destination folder '{safe_dest}' is not selectable");
+                }
+                let listed = dest_mailbox.to_listed_mailbox()?;
+                let name = listed.as_str().to_string();
+                (Some(listed), name, false)
+            }
+            None => return Err(search::missing_folder(dest)),
+        }
+    };
+    let safe_dest = sanitize_folder_name(&planned_dest_name);
 
     let sp = spinner("Searching...");
-    let mut messages = search::search_excluding(session, criteria, Some(&dest))?;
+    let mut messages = search::search_excluding(
+        session,
+        criteria,
+        existing_listed.as_ref().map(|m| m.as_str()),
+    )?;
     sp.finish();
     search::ensure_all_uids_present(&criteria.uids, &messages, &criteria.folder)?;
-    if let Some(account) = account_name {
+    if let Some(account) = options.account_name {
         for msg in &mut messages {
             msg.account = Some(account.to_string());
         }
@@ -117,12 +175,13 @@ pub fn search_and_move_with_receipt(
     let planned_messages = action_messages(&messages, &criteria.folder);
 
     if messages.is_empty() {
-        if json {
+        if options.json {
             return Ok(Some(MoveReceipt {
-                action: action.to_string(),
-                account: account_name.map(str::to_string),
-                dry_run,
-                destination: dest.as_str().to_string(),
+                action: options.action.to_string(),
+                account: options.account_name.map(str::to_string),
+                dry_run: options.dry_run,
+                destination: planned_dest_name,
+                created_destination: false,
                 matched: 0,
                 moved: 0,
                 vanished: 0,
@@ -133,48 +192,87 @@ pub fn search_and_move_with_receipt(
         return Ok(None);
     }
 
-    if !json {
+    if !options.json {
         display_messages_with_folder(&messages, criteria.all_folders);
     }
 
-    if dry_run {
-        if json {
+    if options.dry_run {
+        if options.json {
             let matched = planned_messages.len();
             return Ok(Some(MoveReceipt {
-                action: action.to_string(),
-                account: account_name.map(str::to_string),
+                action: options.action.to_string(),
+                account: options.account_name.map(str::to_string),
                 dry_run: true,
-                destination: dest.as_str().to_string(),
+                destination: planned_dest_name,
+                created_destination: false,
                 matched,
                 moved: 0,
                 vanished: 0,
                 messages: planned_messages,
             }));
         }
-        println!(
-            "Dry run: {} message(s) would be moved to {safe_dest}.",
-            messages.len()
-        );
+        if needs_create {
+            println!(
+                "Dry run: {} message(s) would be moved to {safe_dest} (would create folder).",
+                messages.len()
+            );
+        } else {
+            println!(
+                "Dry run: {} message(s) would be moved to {safe_dest}.",
+                messages.len()
+            );
+        }
         return Ok(None);
     }
 
-    // Validate every row's mailbox identity before any mutation.
+    // Validate every row's mailbox identity before prompting, creating, or moving.
     let groups = search::group_message_uids(&messages, None)?;
 
-    if !yes {
-        let confirm = inquire::Confirm::new(&format!(
-            "Move {} message(s) to {safe_dest}?",
-            messages.len()
-        ))
-        .with_default(false)
-        .prompt()
-        .context("Prompt failed (use --yes to skip confirmation or --dry-run to preview)")?;
+    if !options.yes {
+        let prompt = if needs_create {
+            format!(
+                "Move {} message(s) to {safe_dest} (creating folder)?",
+                messages.len()
+            )
+        } else {
+            format!("Move {} message(s) to {safe_dest}?", messages.len())
+        };
+        let confirm = inquire::Confirm::new(&prompt)
+            .with_default(false)
+            .prompt()
+            .context("Prompt failed (use --yes to skip confirmation or --dry-run to preview)")?;
 
         if !confirm {
             println!("Aborted.");
             return Ok(None);
         }
     }
+
+    let (dest_listed, created_destination) = if let Some(listed) = existing_listed {
+        (listed, false)
+    } else {
+        let sp = spinner(&format!("Creating folder '{safe_dest}'..."));
+        let create_res = session
+            .create_mailbox(&planned_dest_name)
+            .with_context(|| format!("Failed to create destination folder '{safe_dest}'"));
+        sp.finish();
+        create_res?;
+
+        let created =
+            search::lookup_created_mailbox(session, &planned_dest_name)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Created destination folder '{safe_dest}', but the server did not list it"
+                )
+            })?;
+        if !created.is_selectable() {
+            bail!(
+                "Created destination folder '{}' is not selectable",
+                sanitize_folder_name(&created.name)
+            );
+        }
+        (created.to_listed_mailbox()?, true)
+    };
+    let safe_dest = sanitize_folder_name(dest_listed.as_str());
 
     let sp = spinner(&format!("Moving to {safe_dest}..."));
 
@@ -196,7 +294,7 @@ pub fn search_and_move_with_receipt(
                 .with_context(|| failed(total))?;
             for set in &search::build_uid_set(&present) {
                 mailbox
-                    .move_uids(set, &dest)
+                    .move_uids(set, &dest_listed)
                     .with_context(|| failed(total))?;
                 total += search::uid_set_len(set);
             }
@@ -209,7 +307,7 @@ pub fn search_and_move_with_receipt(
     }
     sp.finish();
 
-    if json {
+    if options.json {
         let matched = planned_messages.len();
         let moved_messages: Vec<ActionMessage> = planned_messages
             .into_iter()
@@ -217,10 +315,11 @@ pub fn search_and_move_with_receipt(
             .collect();
         let moved = moved_messages.len();
         return Ok(Some(MoveReceipt {
-            action: action.to_string(),
-            account: account_name.map(str::to_string),
+            action: options.action.to_string(),
+            account: options.account_name.map(str::to_string),
             dry_run: false,
-            destination: dest.as_str().to_string(),
+            destination: dest_listed.as_str().to_string(),
+            created_destination,
             matched,
             moved,
             vanished: matched.saturating_sub(moved),
@@ -228,7 +327,11 @@ pub fn search_and_move_with_receipt(
         }));
     }
 
-    println!("Moved {total} message(s) to {safe_dest}.");
+    if created_destination {
+        println!("Moved {total} message(s) to {safe_dest} (created folder).");
+    } else {
+        println!("Moved {total} message(s) to {safe_dest}.");
+    }
     report_vanished(messages.len(), total);
     Ok(None)
 }
@@ -400,6 +503,7 @@ mod tests {
             account: None,
             dry_run: true,
             destination: "Caf&AOk-".to_string(),
+            created_destination: false,
             matched: 1,
             moved: 0,
             vanished: 0,
@@ -412,6 +516,7 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&unnamed).unwrap()).unwrap();
         let object = value.as_object().unwrap();
         assert!(!object.contains_key("account"));
+        assert!(!object.contains_key("created_destination"));
         assert_eq!(object["action"], "delete");
         assert_eq!(object["dry_run"], true);
         assert_eq!(object["destination"], "Caf&AOk-");
@@ -426,6 +531,7 @@ mod tests {
             account: Some("work".to_string()),
             dry_run: false,
             destination: "Archive".to_string(),
+            created_destination: true,
             matched: 3,
             moved: 2,
             vanished: 1,
@@ -445,6 +551,7 @@ mod tests {
         assert_eq!(value["account"], "work");
         assert_eq!(value["action"], "move");
         assert_eq!(value["dry_run"], false);
+        assert_eq!(value["created_destination"], true);
         assert_eq!(value["matched"], 3);
         assert_eq!(value["moved"], 2);
         assert_eq!(value["vanished"], 1);

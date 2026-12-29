@@ -116,6 +116,8 @@ enum Commands {
     Quota(QuotaArgs),
     /// Show per-folder message statistics
     Status(StatusArgs),
+    /// Manage IMAP folders
+    Folder(FolderArgs),
     /// Generate shell completions
     Completions {
         /// Shell to generate for (bash, zsh, fish, powershell, elvish)
@@ -451,6 +453,10 @@ struct MoveArgs {
     #[arg(long)]
     dest: String,
 
+    /// Create the destination folder if it does not exist
+    #[arg(long)]
+    create_dest: bool,
+
     /// Limit number of messages to act on
     #[arg(short = 'n', long)]
     limit: Option<usize>,
@@ -578,6 +584,36 @@ struct QuotaArgs {
 #[derive(Parser)]
 struct StatusArgs {
     /// Output as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Parser)]
+struct FolderArgs {
+    #[command(subcommand)]
+    command: FolderCommands,
+}
+
+#[derive(Subcommand)]
+enum FolderCommands {
+    /// Create a new IMAP folder
+    Create(FolderCreateArgs),
+}
+
+#[derive(Parser)]
+struct FolderCreateArgs {
+    /// Folder name to create
+    name: String,
+
+    /// Succeed without creating if the folder already exists
+    #[arg(long)]
+    if_not_exists: bool,
+
+    /// Show what would be created without acting
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Output result as JSON
     #[arg(long)]
     json: bool,
 }
@@ -1713,6 +1749,117 @@ fn validate_json_output_dir(output_dir: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct CreateFolderReceipt {
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    folder: String,
+    dry_run: bool,
+    created: bool,
+}
+
+fn cmd_folder_create(
+    session: &mut connection::ImapSession,
+    args: &FolderCreateArgs,
+    account_name: Option<&str>,
+) -> Result<()> {
+    let wire_name = session.wire_create_name(&args.name)?;
+    if let Some(existing) = search::lookup_mailbox_for_create(session, &args.name, &wire_name)? {
+        if !existing.is_selectable() {
+            bail!(
+                "Folder '{}' already exists as a non-selectable container",
+                display::sanitize_folder_name(&existing.name)
+            );
+        }
+        if !args.if_not_exists {
+            bail!(
+                "Folder '{}' already exists",
+                display::sanitize_folder_name(&existing.name)
+            );
+        }
+        if args.json {
+            let receipt = CreateFolderReceipt {
+                action: "create_folder",
+                account: account_name.map(str::to_string),
+                folder: existing.name,
+                dry_run: args.dry_run,
+                created: false,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize folder create receipt as JSON")?
+            );
+        } else if args.dry_run {
+            println!(
+                "Dry run: folder '{}' already exists.",
+                display::sanitize_folder_name(&existing.name)
+            );
+        } else {
+            println!(
+                "Folder '{}' already exists.",
+                display::sanitize_folder_name(&existing.name)
+            );
+        }
+        return Ok(());
+    }
+
+    let shown = display::sanitize_folder_name(&wire_name);
+
+    if args.dry_run {
+        if args.json {
+            let receipt = CreateFolderReceipt {
+                action: "create_folder",
+                account: account_name.map(str::to_string),
+                folder: wire_name,
+                dry_run: true,
+                created: false,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize folder create receipt as JSON")?
+            );
+        } else {
+            println!("Dry run: would create folder '{shown}'.");
+        }
+        return Ok(());
+    }
+
+    let sp = display::spinner(&format!("Creating folder '{shown}'..."));
+    let create_res = session
+        .create_mailbox(&wire_name)
+        .with_context(|| format!("Failed to create folder '{shown}'"));
+    sp.finish();
+    create_res?;
+
+    let listed_name = search::lookup_created_mailbox(session, &wire_name)?
+        .map(|mailbox| mailbox.name)
+        .unwrap_or(wire_name);
+
+    if args.json {
+        let receipt = CreateFolderReceipt {
+            action: "create_folder",
+            account: account_name.map(str::to_string),
+            folder: listed_name,
+            dry_run: false,
+            created: true,
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&receipt)
+                .context("Failed to serialize folder create receipt as JSON")?
+        );
+    } else {
+        println!(
+            "Created folder '{}'.",
+            display::sanitize_folder_name(&listed_name)
+        );
+    }
+    Ok(())
+}
+
 fn cmd_export(
     session: &mut connection::ImapSession,
     args: &ExportArgs,
@@ -2732,6 +2879,9 @@ fn validate_cli_usage(cli: &Cli) -> Result<()> {
             validate_filter_args(&args.filter)
         }
         Commands::Count(args) => validate_filter_args(&args.filter),
+        Commands::Folder(args) => match &args.command {
+            FolderCommands::Create(create) => search::validate_folder_name(&create.name),
+        },
         Commands::Quota(_)
         | Commands::Status(_)
         | Commands::Completions { .. }
@@ -2863,15 +3013,18 @@ fn run() -> Result<()> {
             with_account_session(account, |session| {
                 let mut criteria = args.filter.to_criteria(args.limit, &account.default_folder);
                 criteria.uids = args.uid.clone();
-                if let Some(receipt) = delete::search_and_move_with_receipt(
+                if let Some(receipt) = delete::search_and_move_with_options(
                     session,
                     &mut criteria,
                     &args.dest,
-                    "move",
-                    args.yes,
-                    args.dry_run,
-                    args.json,
-                    account.name.as_deref(),
+                    delete::MoveOptions {
+                        action: "move",
+                        yes: args.yes,
+                        dry_run: args.dry_run,
+                        json: args.json,
+                        create_dest: args.create_dest,
+                        account_name: account.name.as_deref(),
+                    },
                 )? {
                     println!(
                         "{}",
@@ -2907,6 +3060,14 @@ fn run() -> Result<()> {
         Commands::Count(args) => cmd_count_accounts(&accounts, args),
         Commands::Quota(args) => cmd_quota_accounts(&accounts, args.json),
         Commands::Status(args) => cmd_status_accounts(&accounts, args.json),
+        Commands::Folder(args) => {
+            let account = &accounts[0];
+            with_account_session(account, |session| match &args.command {
+                FolderCommands::Create(create) => {
+                    cmd_folder_create(session, create, account.name.as_deref())
+                }
+            })
+        }
         Commands::Completions { .. } | Commands::Manpage => unreachable!(),
     };
 
@@ -4123,6 +4284,53 @@ mod tests {
             let cli = Cli::try_parse_from(&args).unwrap();
             assert!(validate_cli_usage(&cli).is_ok(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn folder_create_and_move_create_dest_clap_and_usage_validation() {
+        let cli = Cli::try_parse_from([
+            "slashmail",
+            "folder",
+            "create",
+            "Projects/2026",
+            "--if-not-exists",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::Folder(folder) = &cli.command else {
+            panic!("expected folder command");
+        };
+        let FolderCommands::Create(args) = &folder.command;
+        assert_eq!(args.name, "Projects/2026");
+        assert!(args.if_not_exists);
+        assert!(args.dry_run);
+        assert!(args.json);
+        assert!(validate_cli_usage(&cli).is_ok());
+
+        for bad in [
+            vec!["slashmail", "folder", "create", ""],
+            vec!["slashmail", "folder", "create", "Bad\r\nName"],
+            vec!["slashmail", "--all-accounts", "folder", "create", "Archive"],
+        ] {
+            let cli = Cli::try_parse_from(&bad).unwrap();
+            let err = validate_cli_usage(&cli).unwrap_err();
+            assert!(err.downcast_ref::<UsageError>().is_some(), "{bad:?}");
+        }
+
+        let cli = Cli::try_parse_from([
+            "slashmail",
+            "move",
+            "--dest",
+            "New",
+            "--create-dest",
+            "--yes",
+        ])
+        .unwrap();
+        let Commands::Move(args) = cli.command else {
+            panic!("expected move command");
+        };
+        assert!(args.create_dest);
     }
 
     #[cfg(unix)]

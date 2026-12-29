@@ -64,9 +64,10 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `read` | Display message content without marking it seen | `-n/--limit` (default `1`), repeatable `--uid UID` (exact messages in `--folder`, caller order; conflicts with `--all-folders`/`--limit`/search filters/`--all-accounts`), `--json` |
 | `count` | Fast count without fetching content | `--json` |
 | `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes`, `--json` |
-| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes`, `--json` |
+| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--create-dest`, `--dry-run`, `--yes`, `--json` |
 | `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes`, `--json` |
 | `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes`, `--json` |
+| `folder create NAME` | Create an IMAP mailbox on one account (no prompt) | `--if-not-exists`, `--dry-run`, `--json` |
 | `status` | Per-folder message stats | `--json` |
 | `quota` | Mailbox capacity usage (on `--all-accounts`, warns and skips servers lacking `QUOTA`) | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
@@ -75,6 +76,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 
 - **Always `--dry-run` first** for delete, move, and bulk mark operations. Show the user what will be affected before executing.
 - **Never pass `--yes` to delete, move, or mark** without showing the matching dry-run results to the user first and getting confirmation.
+- **Folder creation (`folder create`, `move --create-dest`):** `folder create` is additive and requires no prompt (it fails on an existing folder unless `--if-not-exists` is passed, fails even with `--if-not-exists` if the name exists as a `\Noselect` container, and `--all-accounts` exits `2`). `move --create-dest` never creates the folder on `--dry-run`, 0 matches, missing `--uid`, declined prompt, or existing `\Noselect` container. Pass server namespace prefixes explicitly (for example `Folders/Clients` on Proton Mail Bridge).
 - **On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run`** (it never implies `--yes` and exits `2` before config or network I/O otherwise); prefer `--dry-run --json` first when inspecting programmatically.
 - **Preview exports with `export --dry-run`** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
 - **Prefer exact `--uid` with explicit `--folder` after `search --json` or `read --uid`.** When deleting, moving, marking, or exporting specific messages already identified by `search --json` or `read --uid`, pass repeatable `--uid UID` and explicit `--folder FOLDER` instead of reconstructing search filters. `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, deduplicates repeated UIDs, and aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing in that folder. `--all-accounts` remains unsupported on `delete`, `move`, `mark`, and `export`.
@@ -151,10 +153,11 @@ With `--json`, `draft` and `reply` print one object with `account` (the account 
 - `count --json` returns `{"folder": "...", "count": N}` (direct/legacy single-folder), `{"folders": [{"folder": "...", "count": N}, ...], "total": N}` (direct/legacy `--all-folders`), `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}` (named account single-folder), or `{"accounts": [{"account": "...", "folders": [...], "total": N}], "total": N}` (named account `--all-folders`).
 - `attachments --json` (without `--save`) returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
 - Action receipts (`--json` on `delete`, `move`, `mark`, `export`, and `attachments --save`) print one compact JSON object to stdout, omit `account` for direct/legacy connections, keep raw server folder names (including modified UTF-7), filenames, and paths unsanitized, emit valid `0`-count receipts on zero matches, and suppress stdout tables/prose/`report_vanished` (runtime errors print sanitized stderr and exit `1` with empty stdout). On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run` (exit `2` before config or network I/O otherwise):
-  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"created_destination"?:true,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}` (`created_destination` is included only when `move --create-dest` created the destination folder)
   - `mark`: `{"action":"mark","account"?:string,"dry_run":bool,"flags":["read"|"unread"|"flagged"|"unflagged"],"matched":N,"updated":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
   - `export`: `{"action":"export","account"?:string,"dry_run":bool,"output_dir":string,"force":bool,"matched":N,"exported":N,"skipped":N,"vanished":N,"files":[{"folder":string,"uid":N,"path":string,"status":"planned"|"exported"|"skipped"}]}`
   - `attachments --save`: `{"action":"save_attachments","account"?:string,"folder":string,"uid":N,"dry_run":bool,"output_dir":string,"force":bool,"saved":N,"files":[{"part":string,"filename":string,"path":string,"size":N}]}`
+- `folder create --json` returns `{"action":"create_folder","account"?:string,"folder":string,"dry_run":bool,"created":bool}`.
 - `status --json` returns an array of objects with optional `account` (for named accounts), `folder`, `messages`, `unseen`, and `recent` (`u32` or `null` when unknown).
 - `quota --json` returns an array of objects with optional `account` (for named accounts), `resource`, `used`, and `limit` (`STORAGE` values are in KiB).
 - Never pass an empty text filter (for example an unset variable as `--from`); slashmail rejects it rather than matching every message.

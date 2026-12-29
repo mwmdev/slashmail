@@ -3285,3 +3285,124 @@ fn cli_action_commands_emit_json_receipts_for_dry_run_and_apply() {
     );
     session.logout().unwrap();
 }
+
+#[test]
+fn cli_folder_create_and_move_create_dest_against_greenmail() {
+    let owner = unique_user();
+    let mut session = imap_connect(&owner);
+    send_email(&owner, "File Me", "folder creation body");
+    wait_for_delivery(&owner, 1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_json = |args: &[&str]| -> serde_json::Value {
+        let mut command = personal_cmd(&owner, dir.path());
+        command.args(args);
+        let out = assert_cmd_success(command.output().unwrap());
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("invalid JSON {e}: {out}"))
+    };
+
+    // folder create --dry-run --json does not create.
+    let dry = run_json(&["folder", "create", "Projects", "--dry-run", "--json"]);
+    assert_eq!(dry["action"], "create_folder");
+    assert_eq!(dry["account"], "personal");
+    assert_eq!(dry["folder"], "Projects");
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["created"], false);
+    assert!(search::lookup_mailbox(&mut session, "Projects")
+        .unwrap()
+        .is_none());
+
+    // folder create creates the folder and rejects duplicate without --if-not-exists.
+    let created = run_json(&["folder", "create", "Projects", "--json"]);
+    assert_eq!(created["created"], true);
+    assert_eq!(created["dry_run"], false);
+    assert!(search::lookup_mailbox(&mut session, "Projects")
+        .unwrap()
+        .is_some());
+
+    let mut dup_cmd = personal_cmd(&owner, dir.path());
+    dup_cmd.args(["folder", "create", "Projects", "--json"]);
+    let dup_out = dup_cmd.output().unwrap();
+    assert_eq!(dup_out.status.code(), Some(1));
+    assert!(dup_out.stdout.is_empty());
+
+    // --if-not-exists succeeds with created: false.
+    let existing = run_json(&["folder", "create", "Projects", "--if-not-exists", "--json"]);
+    assert_eq!(existing["created"], false);
+    assert_eq!(existing["folder"], "Projects");
+
+    // Nested and non-ASCII folder creation.
+    let nested = run_json(&["folder", "create", "Projects/2026", "--json"]);
+    assert_eq!(nested["created"], true);
+    assert_eq!(nested["folder"], "Projects/2026");
+
+    let cafe = run_json(&["folder", "create", "Café", "--json"]);
+    assert_eq!(cafe["created"], true);
+    assert_eq!(cafe["folder"], slashmail::utf7::encode("Café"));
+    assert!(search::lookup_mailbox(&mut session, "Café")
+        .unwrap()
+        .is_some());
+
+    // move --create-dest skips CREATE on --dry-run and on 0 matches.
+    let move_dry = run_json(&[
+        "move",
+        "--dest",
+        "Filed",
+        "--create-dest",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(move_dry["dry_run"], true);
+    assert!(!move_dry
+        .as_object()
+        .unwrap()
+        .contains_key("created_destination"));
+    assert!(search::lookup_mailbox(&mut session, "Filed")
+        .unwrap()
+        .is_none());
+
+    let move_zero = run_json(&[
+        "move",
+        "--dest",
+        "Filed",
+        "--create-dest",
+        "--subject",
+        "nomatch",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(move_zero["matched"], 0);
+    assert_eq!(move_zero["moved"], 0);
+    assert!(!move_zero
+        .as_object()
+        .unwrap()
+        .contains_key("created_destination"));
+    assert!(search::lookup_mailbox(&mut session, "Filed")
+        .unwrap()
+        .is_none());
+
+    // move --create-dest creates the destination and moves the message.
+    let move_yes = run_json(&[
+        "move",
+        "--dest",
+        "Filed",
+        "--create-dest",
+        "--subject",
+        "File Me",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(move_yes["action"], "move");
+    assert_eq!(move_yes["destination"], "Filed");
+    assert_eq!(move_yes["created_destination"], true);
+    assert_eq!(move_yes["matched"], 1);
+    assert_eq!(move_yes["moved"], 1);
+    assert_eq!(move_yes["vanished"], 0);
+    assert_eq!(
+        search::search(&mut session, &mut default_criteria("Filed"))
+            .unwrap()
+            .len(),
+        1
+    );
+    session.logout().unwrap();
+}

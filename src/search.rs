@@ -1176,6 +1176,64 @@ fn drop_gmail_label_duplicates(messages: Vec<MessageRow>) -> Vec<MessageRow> {
         .collect()
 }
 
+/// Match a mailbox strictly by its exact wire name (INBOX case-insensitively),
+/// or by stripping a single trailing hierarchy delimiter per RFC 3501 §6.3.3.
+/// Never falls back to `utf7::encode`, so already-encoded names like `R&-D`
+/// cannot double-encode into `R&--D`.
+pub(crate) fn find_created_mailbox<'a>(
+    mailboxes: &'a [MailboxListing],
+    wire_name: &str,
+) -> Option<&'a MailboxListing> {
+    if let Some(exact) = mailboxes
+        .iter()
+        .find(|mailbox| same_mailbox(&mailbox.name, wire_name))
+    {
+        return Some(exact);
+    }
+    mailboxes.iter().find(|mailbox| {
+        mailbox
+            .delimiter
+            .as_deref()
+            .filter(|delimiter| !delimiter.is_empty())
+            .and_then(|delimiter| wire_name.strip_suffix(delimiter))
+            .filter(|stripped| !stripped.is_empty())
+            .is_some_and(|stripped| same_mailbox(&mailbox.name, stripped))
+    })
+}
+
+/// Pre-`CREATE` existence check respecting the session's negotiated CREATE
+/// encoding: under `UTF8=ACCEPT`, matches only `wire_name` (exact or stripped
+/// trailing delimiter) so requesting literal `R&D` never matches `R&-D`; under
+/// RFC 3501, also checks raw `requested` when different from `wire_name` so
+/// servers listing raw UTF-8 names are still detected without double-encoding.
+pub fn lookup_mailbox_for_create(
+    session: &mut ImapSession,
+    requested: &str,
+    wire_name: &str,
+) -> Result<Option<MailboxListing>> {
+    validate_folder_name(requested)?;
+    let folders = session.list_all().context("Failed to list folders")?;
+    let found = find_created_mailbox(&folders, wire_name).or_else(|| {
+        if !session.utf8_enabled() && requested != wire_name {
+            find_created_mailbox(&folders, requested)
+        } else {
+            None
+        }
+    });
+    Ok(found.cloned())
+}
+
+/// Post-`CREATE` verification lookup matching `wire_name` exactly (or with a
+/// server-stripped trailing hierarchy delimiter per RFC 3501 §6.3.3), without
+/// ever re-running `utf7::encode`.
+pub fn lookup_created_mailbox(
+    session: &mut ImapSession,
+    wire_name: &str,
+) -> Result<Option<MailboxListing>> {
+    let folders = session.list_all().context("Failed to list folders")?;
+    Ok(find_created_mailbox(&folders, wire_name).cloned())
+}
+
 /// The server's listed [`MailboxListing`] for a user-supplied folder, or
 /// `None` if it is not listed.
 pub fn lookup_mailbox(
@@ -2603,5 +2661,50 @@ mod tests {
         got.sort_unstable();
         assert_eq!(got, vec![2, 4]);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn find_created_mailbox_matches_exact_or_trailing_delimiter_without_double_encoding() {
+        let listing = |name: &str, delimiter: Option<&str>| MailboxListing {
+            name: name.to_string(),
+            attributes: Vec::new(),
+            delimiter: delimiter.map(str::to_string),
+        };
+        let boxes = vec![
+            listing("INBOX", Some("/")),
+            listing("R&--D", Some("/")),
+            listing("Projects", Some("/")),
+            listing("Notes", Some(".")),
+        ];
+        // Never double-encodes `R&-D` into `R&--D`.
+        assert!(find_created_mailbox(&boxes, "R&-D").is_none());
+        assert_eq!(
+            find_created_mailbox(&boxes, "R&--D").map(|m| m.name.as_str()),
+            Some("R&--D")
+        );
+        // Trailing hierarchy delimiter per RFC 3501 §6.3.3.
+        assert_eq!(
+            find_created_mailbox(&boxes, "Projects/").map(|m| m.name.as_str()),
+            Some("Projects")
+        );
+        assert_eq!(
+            find_created_mailbox(&boxes, "Notes.").map(|m| m.name.as_str()),
+            Some("Notes")
+        );
+        assert!(find_created_mailbox(&boxes, "/").is_none());
+        // Prefers exact match when both exist.
+        let both = vec![
+            listing("Projects", Some("/")),
+            listing("Projects/", Some("/")),
+        ];
+        assert_eq!(
+            find_created_mailbox(&both, "Projects/").map(|m| m.name.as_str()),
+            Some("Projects/")
+        );
+        // INBOX remains case-insensitive.
+        assert_eq!(
+            find_created_mailbox(&boxes, "inbox").map(|m| m.name.as_str()),
+            Some("INBOX")
+        );
     }
 }

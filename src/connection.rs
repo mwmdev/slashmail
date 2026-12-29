@@ -105,6 +105,23 @@ impl<S: Read> TransportState<S> {
             self.read_pos = 0;
         }
     }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let available = &self.read_buf[self.read_pos..];
+        let copied = available.len().min(buf.len());
+        if copied > 0 {
+            buf[..copied].copy_from_slice(&available[..copied]);
+            self.read_pos += copied;
+            if self.read_pos >= self.read_buf.len() {
+                self.read_buf.clear();
+                self.read_pos = 0;
+            }
+        }
+        if copied < buf.len() {
+            self.stream.read_exact(&mut buf[copied..])?;
+        }
+        Ok(())
+    }
 }
 
 /// Shared buffered stream wrapper that returns at most one LF-terminated line
@@ -154,6 +171,11 @@ impl<S: Read> SharedTransport<S> {
     fn read_line(&self, into: &mut Vec<u8>) -> io::Result<usize> {
         let mut state = self.state.lock().expect("transport mutex poisoned");
         state.read_line(into)
+    }
+
+    fn read_exact(&self, buf: &mut [u8]) -> io::Result<()> {
+        let mut state = self.state.lock().expect("transport mutex poisoned");
+        state.read_exact(buf)
     }
 }
 
@@ -303,10 +325,19 @@ pub struct VerifiedWriteMailbox<'a> {
 }
 
 impl ImapSession {
-    /// List every mailbox (`LIST "" *`). Quoted names are unescaped; names
-    /// sent as literals are kept byte-for-byte.
+    /// Whether RFC 6855 `UTF8=ACCEPT` was enabled after login.
+    pub fn utf8_enabled(&self) -> bool {
+        self.utf8_enabled
+    }
+
+    /// List every mailbox (`LIST "" *`). Quoted names (including quoted UTF-8
+    /// from `UTF8=ACCEPT` servers) are unescaped; names sent as literals are
+    /// kept byte-for-byte.
     pub fn list_all(&mut self) -> Result<Vec<MailboxListing>> {
-        let data = self.run_command_and_read_response(r#"LIST "" *"#)?;
+        let data = match &mut self.inner {
+            Inner::Plain(s, transport) => list_over_transport(s, transport)?,
+            Inner::Tls(s, transport) => list_over_transport(s, transport)?,
+        };
         parse_list_response(&data)
     }
 
@@ -421,7 +452,27 @@ impl ImapSession {
         Ok(VerifiedWriteMailbox { session: self })
     }
 
-    #[cfg(any(test, feature = "integration-tests"))]
+    /// Compute the wire mailbox name for IMAP `CREATE`.
+    ///
+    /// When RFC 6855 `UTF8=ACCEPT` is enabled, returns the validated UTF-8
+    /// name verbatim. Otherwise (RFC 3501 §5.1.3), preserves already-canonical
+    /// ASCII modified UTF-7 (such as `Caf&AOk-` or `R&-D`) verbatim and
+    /// encodes non-ASCII names and unescaped `&` (such as `R&D`) with
+    /// [`crate::utf7::encode`].
+    pub fn wire_create_name(&self, requested: &str) -> Result<String> {
+        validate_folder_name(requested)?;
+        if self.utf8_enabled || (requested.is_ascii() && crate::utf7::decode(requested).is_some()) {
+            Ok(requested.to_string())
+        } else {
+            Ok(crate::utf7::encode(requested))
+        }
+    }
+
+    /// Create a mailbox using the wire name produced by [`Self::wire_create_name`].
+    pub fn create_mailbox(&mut self, wire_name: &str) -> Result<()> {
+        self.create(wire_name).context("IMAP CREATE failed")
+    }
+
     fn create(&mut self, mailbox: &str) -> imap::error::Result<()> {
         validate_mailbox_arg(mailbox)?;
         if self.use_mailbox_literal(mailbox) {
@@ -887,8 +938,7 @@ fn parse_uid_set_ranges(uid_set: &str) -> Result<Vec<(u32, u32)>> {
 impl ImapSession {
     /// Integration-test fixture helper: create a mailbox.
     pub fn test_create_mailbox(&mut self, mailbox: &str) -> Result<()> {
-        self.create(mailbox)?;
-        Ok(())
+        self.create_mailbox(mailbox)
     }
 
     /// Integration-test fixture helper: SELECT a mailbox and run `UID SEARCH`.
@@ -980,6 +1030,207 @@ impl ImapSession {
         self.select(mailbox)?;
         self.uid_store(uid_set, op)?;
         Ok(())
+    }
+}
+
+const MAX_LIST_LITERAL_BYTES: usize = 16 * 1024 * 1024;
+
+fn trailing_literal_len(line: &[u8]) -> Result<Option<usize>> {
+    let trimmed = line
+        .strip_suffix(b"\r\n")
+        .or_else(|| line.strip_suffix(b"\n"))
+        .unwrap_or(line);
+    let Some(before_brace) = trimmed.strip_suffix(b"}") else {
+        return Ok(None);
+    };
+    let Some(open) = before_brace.iter().rposition(|&b| b == b'{') else {
+        return Ok(None);
+    };
+    let digits = &before_brace[open + 1..];
+    if digits.is_empty() || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return Ok(None);
+    }
+    let len_str = std::str::from_utf8(digits).expect("digits are ASCII");
+    let len: usize = len_str
+        .parse()
+        .context("IMAP LIST literal length overflow")?;
+    if len > MAX_LIST_LITERAL_BYTES {
+        anyhow::bail!("IMAP LIST literal length {len} exceeds limit");
+    }
+    Ok(Some(len))
+}
+
+/// Rewrite a `* LIST (...) <delim> "<utf8>"\r\n` response line whose mailbox
+/// name is a quoted UTF-8 string into an equivalent IMAP literal line so
+/// `imap-proto 0.16` (whose quoted-char grammar allows only `0x01..=0x7F`) can
+/// parse it verbatim.
+fn rewrite_quoted_utf8_list_line(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_ascii() {
+        return None;
+    }
+    let line = raw
+        .strip_suffix(b"\r\n")
+        .or_else(|| raw.strip_suffix(b"\n"))
+        .unwrap_or(raw);
+    if line.len() < 7 || !line[..7].eq_ignore_ascii_case(b"* LIST ") || !line.ends_with(b"\"") {
+        return None;
+    }
+
+    let mut idx = 7usize;
+    while idx < line.len() && line[idx] == b' ' {
+        idx += 1;
+    }
+    if idx >= line.len() || line[idx] != b'(' {
+        return None;
+    }
+    let close_attrs = line[idx..].iter().position(|&b| b == b')')?;
+    idx += close_attrs + 1;
+    if idx >= line.len() || line[idx] != b' ' {
+        return None;
+    }
+    while idx < line.len() && line[idx] == b' ' {
+        idx += 1;
+    }
+
+    // Delimiter: NIL or quoted string.
+    if line[idx..].len() >= 3 && line[idx..idx + 3].eq_ignore_ascii_case(b"NIL") {
+        idx += 3;
+    } else if idx < line.len() && line[idx] == b'"' {
+        idx += 1;
+        let mut closed = false;
+        while idx < line.len() {
+            match line[idx] {
+                b'\\' if idx + 1 < line.len() && matches!(line[idx + 1], b'\\' | b'"') => {
+                    idx += 2;
+                }
+                b'\\' => return None,
+                b'"' => {
+                    idx += 1;
+                    closed = true;
+                    break;
+                }
+                _ => idx += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+    } else {
+        return None;
+    }
+
+    if idx >= line.len() || line[idx] != b' ' {
+        return None;
+    }
+    while idx < line.len() && line[idx] == b' ' {
+        idx += 1;
+    }
+
+    let name_start = idx;
+    let quoted = &line[name_start..];
+    if quoted.len() < 2 || quoted.first() != Some(&b'"') || quoted.last() != Some(&b'"') {
+        return None;
+    }
+
+    let inner = &quoted[1..quoted.len() - 1];
+    let mut unescaped = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        match inner[i] {
+            b'\\' if i + 1 < inner.len() && matches!(inner[i + 1], b'\\' | b'"') => {
+                unescaped.push(inner[i + 1]);
+                i += 2;
+            }
+            b'\\' | b'"' => return None,
+            byte => {
+                unescaped.push(byte);
+                i += 1;
+            }
+        }
+    }
+    std::str::from_utf8(&unescaped).ok()?;
+
+    let mut rewritten = Vec::with_capacity(line.len() + 16);
+    rewritten.extend_from_slice(&line[..name_start]);
+    rewritten.extend_from_slice(format!("{{{}}}\r\n", unescaped.len()).as_bytes());
+    rewritten.extend_from_slice(&unescaped);
+    rewritten.extend_from_slice(b"\r\n");
+    Some(rewritten)
+}
+
+fn is_untagged_status_response(line: &[u8]) -> bool {
+    const PREFIXES: [&[u8]; 4] = [b"* OK ", b"* NO ", b"* BAD ", b"* PREAUTH "];
+    PREFIXES.iter().any(|prefix| {
+        line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix)
+    })
+}
+
+fn list_over_transport<S: Read + Write>(
+    session: &mut Session<SharedTransport<S>>,
+    transport: &SharedTransport<S>,
+) -> Result<Vec<u8>> {
+    transport.begin_tag_capture();
+    session
+        .run_command(r#"LIST "" *"#)
+        .context("Failed to send IMAP LIST")?;
+    let tag = transport.take_captured_tag();
+    if tag.is_empty() {
+        anyhow::bail!("Failed to capture IMAP LIST command tag");
+    }
+    let tag_prefix = format!("{tag} ");
+    let mut untagged = Vec::new();
+    let mut resp = Vec::new();
+
+    loop {
+        resp.clear();
+        let mut line_start = 0usize;
+        if transport
+            .read_line(&mut resp)
+            .context("Failed to read IMAP LIST response")?
+            == 0
+        {
+            anyhow::bail!("Unexpected EOF while reading LIST response");
+        }
+
+        // Classify tagged completions and untagged status responses before
+        // looking for trailing IMAP literal markers; status text may end in `{N}`.
+        if resp.starts_with(tag_prefix.as_bytes()) {
+            let rest = &resp[tag_prefix.len()..];
+            let status_end = rest
+                .iter()
+                .position(|&b| matches!(b, b' ' | b'\r' | b'\n'))
+                .unwrap_or(rest.len());
+            if rest[..status_end].eq_ignore_ascii_case(b"OK") {
+                return Ok(untagged);
+            }
+            anyhow::bail!("IMAP LIST failed: {}", String::from_utf8_lossy(rest).trim());
+        } else if resp.len() >= 6 && resp[..6].eq_ignore_ascii_case(b"* BYE ") {
+            anyhow::bail!("Server closed connection (BYE) during LIST");
+        } else if is_untagged_status_response(&resp) {
+            continue;
+        }
+
+        while let Some(len) = trailing_literal_len(&resp[line_start..])? {
+            let start = resp.len();
+            resp.resize(start + len, 0);
+            transport
+                .read_exact(&mut resp[start..start + len])
+                .context("Failed to read IMAP LIST literal")?;
+            line_start = resp.len();
+            if transport
+                .read_line(&mut resp)
+                .context("Failed to read IMAP LIST response")?
+                == 0
+            {
+                anyhow::bail!("Unexpected EOF while reading LIST literal");
+            }
+        }
+
+        if let Some(rewritten) = rewrite_quoted_utf8_list_line(&resp) {
+            untagged.extend_from_slice(&rewritten);
+        } else {
+            untagged.extend_from_slice(&resp);
+        }
     }
 }
 
@@ -2510,6 +2761,189 @@ mod tests {
         );
         assert_eq!(headers, vec![(5, hdr.to_vec())]);
 
+        server.join().unwrap();
+    }
+
+    fn scripted_create_session<F>(caps: &str, handler: F) -> (ImapSession, thread::JoinHandle<()>)
+    where
+        F: FnOnce(&mut BufReader<TcpStream>, &mut TcpStream) + Send + 'static,
+    {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let caps = caps.to_string();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            stream.write_all(b"* OK scripted IMAP server\r\n").unwrap();
+
+            let login = read_command(&mut reader);
+            writeln!(stream, "{} OK logged in\r", command_tag(&login)).unwrap();
+
+            let capability = read_command(&mut reader);
+            write!(
+                stream,
+                "* CAPABILITY {caps}\r\n{} OK capabilities\r\n",
+                command_tag(&capability)
+            )
+            .unwrap();
+
+            if caps.contains("ENABLE") && caps.contains("UTF8=ACCEPT") {
+                let enable = read_command(&mut reader);
+                assert!(enable.ends_with(" ENABLE UTF8=ACCEPT\r\n"), "{enable}");
+                write!(
+                    stream,
+                    "* ENABLED UTF8=ACCEPT\r\n{} OK enabled\r\n",
+                    command_tag(&enable)
+                )
+                .unwrap();
+            }
+
+            handler(&mut reader, &mut stream);
+        });
+
+        let session = connect("127.0.0.1", port, false, "user", "password").unwrap();
+        (session, server)
+    }
+
+    #[test]
+    fn wire_create_name_respects_rfc3501_utf7_and_utf8_accept() {
+        let (session, server) = scripted_create_session("IMAP4rev1 LITERAL+", |_, _| {});
+        assert_eq!(
+            session.wire_create_name("Archive/2026").unwrap(),
+            "Archive/2026"
+        );
+        assert_eq!(session.wire_create_name("Café").unwrap(), "Caf&AOk-");
+        assert_eq!(session.wire_create_name("Caf&AOk-").unwrap(), "Caf&AOk-");
+        assert_eq!(session.wire_create_name("R&D").unwrap(), "R&-D");
+        assert_eq!(session.wire_create_name("R&-D").unwrap(), "R&-D");
+        assert!(session.wire_create_name("").is_err());
+        assert!(session.wire_create_name("Bad\r\nName").is_err());
+        drop(session);
+        server.join().unwrap();
+
+        let (session, server) =
+            scripted_create_session("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+", |_, _| {});
+        assert_eq!(session.wire_create_name("Café").unwrap(), "Café");
+        assert_eq!(session.wire_create_name("R&D").unwrap(), "R&D");
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn create_mailbox_sends_create_and_propagates_no() {
+        let (mut session, server) =
+            scripted_create_session("IMAP4rev1 LITERAL+", |reader, stream| {
+                let first = read_command(reader);
+                assert!(
+                    first.contains("CREATE \"Archive\"") || first.contains("CREATE Archive"),
+                    "{first}"
+                );
+                writeln!(stream, "{} OK created\r", command_tag(&first)).unwrap();
+
+                let second = read_command(reader);
+                assert!(
+                    second.contains("CREATE \"Caf&AOk-\"") || second.contains("CREATE Caf&AOk-"),
+                    "{second}"
+                );
+                writeln!(stream, "{} OK created\r", command_tag(&second)).unwrap();
+
+                let third = read_command(reader);
+                writeln!(stream, "{} NO already exists\r", command_tag(&third)).unwrap();
+            });
+        session.create_mailbox("Archive").unwrap();
+        session.create_mailbox("Caf&AOk-").unwrap();
+        let err = session.create_mailbox("Archive").unwrap_err().to_string();
+        assert!(err.contains("IMAP CREATE failed"), "{err}");
+        drop(session);
+        server.join().unwrap();
+
+        let (mut session, server) =
+            scripted_create_session("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+", |reader, stream| {
+                let cmd = read_command(reader);
+                assert!(
+                    cmd.contains("CREATE \"Café\"") || cmd.contains("CREATE Café"),
+                    "{cmd}"
+                );
+                writeln!(stream, "{} OK created\r", command_tag(&cmd)).unwrap();
+            });
+        session.create_mailbox("Café").unwrap();
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rewrite_quoted_utf8_list_line_handles_utf8_escapes_and_skips_ascii_or_invalid() {
+        let simple =
+            rewrite_quoted_utf8_list_line(b"* LIST (\\HasNoChildren) \"/\" \"Caf\xc3\xa9\"\r\n")
+                .unwrap();
+        assert_eq!(
+            simple,
+            b"* LIST (\\HasNoChildren) \"/\" {5}\r\nCaf\xc3\xa9\r\n"
+        );
+
+        let escaped =
+            rewrite_quoted_utf8_list_line(b"* LIST () NIL \"A\\\"Caf\xc3\xa9\\\\B\"\r\n").unwrap();
+        assert_eq!(escaped, b"* LIST () NIL {9}\r\nA\"Caf\xc3\xa9\\B\r\n");
+
+        assert!(rewrite_quoted_utf8_list_line(b"* LIST () \"/\" \"Archive\"\r\n").is_none());
+        assert!(rewrite_quoted_utf8_list_line(b"* LIST () \"/\" \"bad\xff\"\r\n").is_none());
+        assert!(rewrite_quoted_utf8_list_line(b"* LIST () \"/\" \"a\"extra\"\r\n").is_none());
+        assert!(rewrite_quoted_utf8_list_line(b"* LIST () \"/\" \"Caf\xc3\xa9\\Q\"\r\n").is_none());
+        assert!(parse_list_response(b"* LIST () \"/\" \"Caf\xc3\xa9\\Q\"\r\n").is_err());
+    }
+
+    #[test]
+    fn list_all_ignores_brace_suffix_in_status_and_tagged_completion() {
+        let (mut session, server) = scripted_create_session(
+            "IMAP4rev1 LITERAL+",
+            |reader, stream| {
+                let first = read_command(reader);
+                assert!(first.contains(r#"LIST "" *"#), "{first}");
+                write!(
+                    stream,
+                    "* OK status {{99}}\r\n* LIST () \"/\" \"INBOX\"\r\n{} OK LIST completed {{12}}\r\n",
+                    command_tag(&first)
+                )
+                .unwrap();
+            },
+        );
+        let listed = session.list_all().unwrap();
+        let names: Vec<_> = listed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["INBOX"]);
+        drop(session);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn list_all_parses_quoted_and_literal_utf8_and_propagates_no() {
+        let (mut session, server) = scripted_create_session(
+            "IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+",
+            |reader, stream| {
+                let first = read_command(reader);
+                assert!(first.contains(r#"LIST "" *"#), "{first}");
+                let cafe = "Café";
+                write!(
+                    stream,
+                    "* LIST () \"/\" \"{cafe}\"\r\n* LIST () \"/\" {{{len}}}\r\n{cafe}2\r\n{} OK listed\r\n",
+                    command_tag(&first),
+                    len = cafe.len() + 1
+                )
+                .unwrap();
+
+                let second = read_command(reader);
+                writeln!(stream, "{} NO denied\r", command_tag(&second)).unwrap();
+            },
+        );
+        let listed = session.list_all().unwrap();
+        let names: Vec<_> = listed.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["Café", "Café2"]);
+        let err = session.list_all().unwrap_err().to_string();
+        assert!(err.contains("IMAP LIST failed"), "{err}");
+        drop(session);
         server.join().unwrap();
     }
 }

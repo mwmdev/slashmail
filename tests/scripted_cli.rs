@@ -105,6 +105,12 @@ struct State {
     unsolicited_fetch: String,
     /// Text after `* OK ` in the greeting.
     greeting: String,
+    /// When true, `CREATE` strips a single trailing `/` like RFC 3501 §6.3.3.
+    strip_trailing_delimiter: bool,
+    /// When true, `CREATE` leaves newly created mailboxes unlisted in `LIST`.
+    unlisted_creates: bool,
+    /// When true, `CREATE` emits non-ASCII names as quoted UTF-8 instead of literals.
+    quote_utf8_list: bool,
 }
 
 impl State {
@@ -803,6 +809,38 @@ fn serve_stream<S: Read + Write>(stream: S, shared: &Mutex<State>) {
                     out.extend(format!("* LIST ({}) \"/\" {name}\r\n", mailbox.attributes).bytes());
                 }
                 out.extend(format!("{tag} OK listed\r\n").bytes());
+            }
+            ("CREATE", _) => {
+                let (raw_name, _) = take_astring(&rest[verb.len() + 1..]);
+                let name = if state.strip_trailing_delimiter {
+                    raw_name
+                        .strip_suffix('/')
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&raw_name)
+                        .to_string()
+                } else {
+                    raw_name
+                };
+                if state.find(&name).is_some() {
+                    out.extend(
+                        format!("{tag} NO [ALREADYEXISTS] mailbox already exists\r\n").bytes(),
+                    );
+                } else {
+                    let is_literal = !name.is_ascii() && !state.quote_utf8_list;
+                    let is_unlisted = state.unlisted_creates;
+                    state.mailboxes.push(Mailbox {
+                        name,
+                        attributes: String::new(),
+                        literal: is_literal,
+                        unlisted: is_unlisted,
+                        uid_validity: vec![Some(100)],
+                        selects: 0,
+                        vanish: Vec::new(),
+                        next_uid: 1,
+                        messages: Vec::new(),
+                    });
+                    out.extend(format!("{tag} OK created\r\n").bytes());
+                }
             }
             ("SELECT" | "EXAMINE", _) => {
                 let (name, _) = take_astring(&rest[verb.len() + 1..]);
@@ -5644,5 +5682,619 @@ fn action_json_rejects_non_utf8_output_dir_before_io() {
             stderr(&output)
         );
         assert!(!bad_dir.exists(), "must not create {bad_dir:?}");
+    }
+}
+
+#[test]
+fn folder_create_covers_validation_dry_run_apply_existing_if_not_exists_utf7_and_utf8_accept() {
+    // Pre-I/O validation (exit 2, empty stdout).
+    for args in [
+        vec!["--no-config", "folder", "create", ""],
+        vec!["--no-config", "folder", "create", "Bad\r\nName"],
+        vec!["--no-config", "--all-accounts", "folder", "create", "Foo"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+    }
+
+    let base_state = || {
+        State::new("IMAP4rev1 LITERAL+")
+            .mailbox("INBOX", &[Some(1)], &[])
+            .mailbox("Caf&AOk-", &[Some(2)], &[])
+    };
+    let creates = |commands: &[String]| -> Vec<String> {
+        commands
+            .iter()
+            .filter(|c| c.starts_with("CREATE "))
+            .cloned()
+            .collect()
+    };
+
+    // --dry-run (JSON and text) sends no CREATE and omits unnamed account.
+    let (output, state) = run(
+        base_state(),
+        &["folder", "create", "Archive", "--dry-run", "--json"],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("account"));
+    assert_eq!(json["action"], "create_folder");
+    assert_eq!(json["folder"], "Archive");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["created"], false);
+
+    let (output, state) = run(base_state(), &["folder", "create", "Archive", "--dry-run"]);
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    assert!(stdout(&output).contains("Dry run: would create folder 'Archive'."));
+
+    // Apply with named account sends CREATE and lists the created mailbox.
+    let dir = tempfile::tempdir().unwrap();
+    let (output, state) = run_named_account_in(
+        base_state(),
+        dir.path(),
+        "work",
+        &["folder", "create", "Projects/2026", "--json"],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Projects/2026""#]);
+    assert!(state.find("Projects/2026").is_some());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["account"], "work");
+    assert_eq!(json["action"], "create_folder");
+    assert_eq!(json["folder"], "Projects/2026");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["created"], true);
+
+    // Already exists (matching decoded form against listed UTF-7) errors with/without --dry-run.
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec!["folder", "create", "Café", "--json"];
+        args.extend_from_slice(extra);
+        let (output, state) = run(base_state(), &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("already exists"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(creates(&state.commands).is_empty());
+    }
+
+    // --if-not-exists succeeds with created: false and no CREATE.
+    let (output, state) = run(
+        base_state(),
+        &["folder", "create", "Café", "--if-not-exists", "--json"],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "Caf&AOk-");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["created"], false);
+
+    // RFC 3501 encodes non-ASCII and literal '&' to modified UTF-7.
+    let (output, state) = run(base_state(), &["folder", "create", "R&D", "--json"]);
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "R&-D""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "R&-D");
+    assert_eq!(json["created"], true);
+
+    let (output, state) = run(base_state(), &["folder", "create", "Théâtre", "--json"]);
+    assert_success(&output);
+    let expected = slashmail::utf7::encode("Théâtre");
+    assert_eq!(
+        creates(&state.commands),
+        [format!(r#"CREATE "{expected}""#)]
+    );
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], expected);
+    assert_eq!(json["created"], true);
+
+    // RFC 6855 UTF8=ACCEPT sends raw UTF-8 directly.
+    let utf8_state =
+        State::new("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+").mailbox("INBOX", &[Some(1)], &[]);
+    let (output, state) = run(utf8_state, &["folder", "create", "Théâtre", "--json"]);
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Théâtre""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "Théâtre");
+    assert_eq!(json["created"], true);
+
+    // Server NO error surfaces sanitized on stderr, empty stdout, exit 1.
+    let mut failing = base_state();
+    failing.fail.push((
+        "CREATE ".to_string(),
+        "namespace\x1b[31m denied".to_string(),
+    ));
+    let (output, _) = run(failing, &["folder", "create", "Forbidden", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(!stderr(&output).contains('\x1b'));
+    assert!(stderr(&output).contains("denied"), "{}", stderr(&output));
+}
+
+#[test]
+fn move_create_dest_covers_safety_existing_apply_vanished_utf7_and_utf8_accept() {
+    let base_state = || {
+        State::new("IMAP4rev1 MOVE LITERAL+")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[message(1, "First"), message(2, "Second")],
+            )
+            .mailbox("Existing", &[Some(20)], &[])
+            .special("Container", "\\Noselect")
+    };
+    let creates = |commands: &[String]| -> Vec<String> {
+        commands
+            .iter()
+            .filter(|c| c.starts_with("CREATE "))
+            .cloned()
+            .collect()
+    };
+
+    // --dry-run (JSON and text) skips CREATE and omits created_destination.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "NewFolder",
+            "--create-dest",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    assert!(mutations(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json
+        .as_object()
+        .unwrap()
+        .contains_key("created_destination"));
+    assert_eq!(json["destination"], "NewFolder");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["matched"], 2);
+    assert_eq!(json["moved"], 0);
+
+    let (output, state) = run(
+        base_state(),
+        &["move", "--dest", "NewFolder", "--create-dest", "--dry-run"],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    assert!(stdout(&output).contains("(would create folder)"));
+
+    // 0 matching messages skips CREATE.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "NewFolder",
+            "--create-dest",
+            "--subject",
+            "nomatch",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json
+        .as_object()
+        .unwrap()
+        .contains_key("created_destination"));
+    assert_eq!(json["destination"], "NewFolder");
+    assert_eq!(json["matched"], 0);
+    assert_eq!(json["moved"], 0);
+
+    // Missing --uid aborts before CREATE.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "NewFolder",
+            "--create-dest",
+            "--uid",
+            "99",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(creates(&state.commands).is_empty());
+
+    // Non-TTY prompt failure without --yes/--dry-run skips CREATE.
+    // Detach from any controlling terminal/console so inquire cannot read `/dev/tty` or `CONIN$`.
+    let (output, state) = {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(base_state());
+        let config = dir.path().join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_slashmail"));
+        cmd.current_dir(dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["--host", "127.0.0.1", "--port", &server.port.to_string()])
+            .args(["-u", "user@example.com"])
+            .args(["move", "--dest", "NewFolder", "--create-dest"])
+            .env("SLASHMAIL_PASS", "secret")
+            .env_remove("SLASHMAIL_USER")
+            .stdin(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            cmd.creation_flags(DETACHED_PROCESS);
+        }
+        let output = cmd.output().unwrap();
+        (output, server.finish())
+    };
+    assert_eq!(output.status.code(), Some(1));
+    assert!(creates(&state.commands).is_empty());
+    assert!(mutations(&state.commands).is_empty());
+
+    // Existing \Noselect container fails without CREATE or MOVE.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "Container",
+            "--create-dest",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr(&output).contains("not selectable"));
+    assert!(creates(&state.commands).is_empty());
+    assert!(mutations(&state.commands).is_empty());
+
+    // Existing selectable destination moves without CREATE and omits created_destination.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "Existing",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json
+        .as_object()
+        .unwrap()
+        .contains_key("created_destination"));
+    assert_eq!(json["destination"], "Existing");
+    assert_eq!(json["moved"], 1);
+
+    // Apply creates missing destination, re-lists it, moves messages, and sets created_destination: true.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "NewFolder",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "NewFolder""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "NewFolder""#]);
+    assert_eq!(state.uids("NewFolder"), [1]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["created_destination"], true);
+    assert_eq!(json["destination"], "NewFolder");
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["moved"], 1);
+    assert_eq!(json["vanished"], 0);
+
+    // All matched UIDs vanishing after CREATE reports created_destination: true, moved: 0.
+    let mut vanished = base_state();
+    vanished.mailboxes[0].vanish.push((2, 1));
+    let (output, state) = run(
+        vanished,
+        &[
+            "move",
+            "--dest",
+            "CreatedEmpty",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "CreatedEmpty""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["created_destination"], true);
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["moved"], 0);
+    assert_eq!(json["vanished"], 1);
+
+    // Non-ASCII destination under RFC 3501 encodes to modified UTF-7.
+    let (output, state) = run(
+        base_state(),
+        &[
+            "move",
+            "--dest",
+            "Café",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Caf&AOk-""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "Caf&AOk-""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["destination"], "Caf&AOk-");
+    assert_eq!(json["created_destination"], true);
+
+    // Non-ASCII destination under UTF8=ACCEPT uses UTF-8 verbatim.
+    let utf8_state = State::new("IMAP4rev1 MOVE ENABLE UTF8=ACCEPT LITERAL+").mailbox(
+        "INBOX",
+        &[Some(10)],
+        &[message(1, "First")],
+    );
+    let (output, state) = run(
+        utf8_state,
+        &[
+            "move",
+            "--dest",
+            "Café",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Café""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "Café""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["destination"], "Café");
+    assert_eq!(json["created_destination"], true);
+}
+
+#[test]
+fn folder_create_and_move_create_dest_handle_vet_edge_cases() {
+    let creates = |commands: &[String]| -> Vec<String> {
+        commands
+            .iter()
+            .filter(|c| c.starts_with("CREATE "))
+            .cloned()
+            .collect()
+    };
+
+    // #1: Post-CREATE verification never double-encodes `R&-D` into `R&--D`.
+    let mut double_enc_state = State::new("IMAP4rev1 MOVE LITERAL+")
+        .mailbox("INBOX", &[Some(10)], &[message(1, "First")])
+        .mailbox("R&--D", &[Some(20)], &[]);
+    double_enc_state.unlisted_creates = true;
+    let (output, state) = run(
+        double_enc_state,
+        &[
+            "move",
+            "--dest",
+            "R&-D",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr(&output).contains("did not list it"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(creates(&state.commands), [r#"CREATE "R&-D""#]);
+    assert!(mutations(&state.commands).is_empty());
+    assert!(state.uids("R&--D").is_empty());
+
+    let mut double_enc_create = State::new("IMAP4rev1 LITERAL+")
+        .mailbox("INBOX", &[Some(10)], &[])
+        .mailbox("R&--D", &[Some(20)], &[]);
+    double_enc_create.unlisted_creates = true;
+    let (output, state) = run(double_enc_create, &["folder", "create", "R&-D", "--json"]);
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "R&-D""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "R&-D");
+    assert_eq!(json["created"], true);
+
+    // #2: Quoted UTF-8 LIST responses work for both folder create and move --create-dest.
+    let mut quoted_create =
+        State::new("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+").mailbox("INBOX", &[Some(1)], &[]);
+    quoted_create.quote_utf8_list = true;
+    let (output, state) = run(quoted_create, &["folder", "create", "Théâtre", "--json"]);
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Théâtre""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "Théâtre");
+    assert_eq!(json["created"], true);
+
+    let mut quoted_move = State::new("IMAP4rev1 MOVE ENABLE UTF8=ACCEPT LITERAL+").mailbox(
+        "INBOX",
+        &[Some(10)],
+        &[message(1, "First")],
+    );
+    quoted_move.quote_utf8_list = true;
+    let (output, state) = run(
+        quoted_move,
+        &[
+            "move",
+            "--dest",
+            "Café",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Café""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "Café""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["destination"], "Café");
+    assert_eq!(json["created_destination"], true);
+
+    // #3: Trailing hierarchy delimiter stripped by server per RFC 3501 §6.3.3.
+    let mut stripped_create = State::new("IMAP4rev1 LITERAL+").mailbox("INBOX", &[Some(1)], &[]);
+    stripped_create.strip_trailing_delimiter = true;
+    let (output, state) = run(
+        stripped_create,
+        &["folder", "create", "Projects/", "--json"],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Projects/""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "Projects");
+    assert_eq!(json["created"], true);
+
+    let mut stripped_existing = State::new("IMAP4rev1 LITERAL+")
+        .mailbox("INBOX", &[Some(1)], &[])
+        .mailbox("Projects", &[Some(2)], &[]);
+    stripped_existing.strip_trailing_delimiter = true;
+    let (output, state) = run(
+        stripped_existing,
+        &["folder", "create", "Projects/", "--if-not-exists", "--json"],
+    );
+    assert_success(&output);
+    assert!(creates(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "Projects");
+    assert_eq!(json["created"], false);
+
+    let mut stripped_move =
+        State::new("IMAP4rev1 MOVE LITERAL+").mailbox("INBOX", &[Some(10)], &[message(1, "First")]);
+    stripped_move.strip_trailing_delimiter = true;
+    let (output, state) = run(
+        stripped_move,
+        &[
+            "move",
+            "--dest",
+            "Projects/",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "Projects/""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "Projects""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["destination"], "Projects");
+    assert_eq!(json["created_destination"], true);
+
+    // #4: Under UTF8=ACCEPT, literal `R&-D` does not collide with requesting `R&D`.
+    let utf8_amp_create = State::new("IMAP4rev1 ENABLE UTF8=ACCEPT LITERAL+")
+        .mailbox("INBOX", &[Some(1)], &[])
+        .mailbox("R&-D", &[Some(2)], &[]);
+    let (output, state) = run(utf8_amp_create, &["folder", "create", "R&D", "--json"]);
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "R&D""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["folder"], "R&D");
+    assert_eq!(json["created"], true);
+
+    let utf8_amp_move = State::new("IMAP4rev1 MOVE ENABLE UTF8=ACCEPT LITERAL+")
+        .mailbox("INBOX", &[Some(10)], &[message(1, "First")])
+        .mailbox("R&-D", &[Some(20)], &[]);
+    let (output, state) = run(
+        utf8_amp_move,
+        &[
+            "move",
+            "--dest",
+            "R&D",
+            "--create-dest",
+            "--subject",
+            "First",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert_eq!(creates(&state.commands), [r#"CREATE "R&D""#]);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "R&D""#]);
+    assert!(state.uids("R&-D").is_empty());
+    assert_eq!(state.uids("R&D"), [1]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["destination"], "R&D");
+    assert_eq!(json["created_destination"], true);
+
+    // #6: Existing \Noselect container fails even with --if-not-exists and --dry-run.
+    for args in [
+        vec!["folder", "create", "Container", "--json"],
+        vec!["folder", "create", "Container", "--if-not-exists", "--json"],
+        vec![
+            "folder",
+            "create",
+            "Container",
+            "--if-not-exists",
+            "--dry-run",
+            "--json",
+        ],
+    ] {
+        let noselect_state = State::new("IMAP4rev1 LITERAL+")
+            .mailbox("INBOX", &[Some(1)], &[])
+            .special("Container", "\\Noselect");
+        let (output, state) = run(noselect_state, &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains("non-selectable"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(creates(&state.commands).is_empty(), "{args:?}");
     }
 }

@@ -65,6 +65,7 @@ Commands:
   count        Count matching messages (no body fetch)
   quota        Show mailbox quota usage
   status       Show per-folder message statistics
+  folder       Manage IMAP folders
   completions  Generate shell completions
 ```
 
@@ -321,10 +322,11 @@ slashmail search --all-folders --thread '<root@example.com>' --json
 - `status --json` returns an array of objects with optional `account` (included for named accounts), `folder` (server-listed folder name), `messages`, `unseen`, and `recent` (each `u32` or `null` when unknown).
 - `quota --json` returns an array of objects with optional `account` (included for named accounts), `resource` (for example `"STORAGE"` or `"MESSAGE"`), `used`, and `limit` (`STORAGE` values are in KiB per RFC 2087).
 - Action receipts (`--json` on `delete`, `move`, `mark`, `export`, and `attachments --save`) print one compact JSON object to stdout, omit `account` for direct/legacy connections, keep raw server folder names (including modified UTF-7), filenames, and filesystem paths unsanitized, emit a valid `0`-count receipt on zero matches (exit `0`), and suppress all tables, prose, and vanished-message lines from stdout (runtime errors print sanitized stderr and exit `1` with empty stdout). On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run` (exit `2` before config or network I/O otherwise):
-  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"created_destination"?:true,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}` (`created_destination` is included only when `move --create-dest` created the destination folder)
   - `mark`: `{"action":"mark","account"?:string,"dry_run":bool,"flags":["read"|"unread"|"flagged"|"unflagged"],"matched":N,"updated":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
   - `export`: `{"action":"export","account"?:string,"dry_run":bool,"output_dir":string,"force":bool,"matched":N,"exported":N,"skipped":N,"vanished":N,"files":[{"folder":string,"uid":N,"path":string,"status":"planned"|"exported"|"skipped"}]}`
   - `attachments --save`: `{"action":"save_attachments","account"?:string,"folder":string,"uid":N,"dry_run":bool,"output_dir":string,"force":bool,"saved":N,"files":[{"part":string,"filename":string,"path":string,"size":N}]}` (without `--save`, `attachments --json` continues returning the metadata array)
+- `folder create --json` returns `{"action":"create_folder","account"?:string,"folder":string,"dry_run":bool,"created":bool}` (omits `account` for direct/legacy connections; `folder` is the server-listed name or planned wire name on `--dry-run`).
 
 ### Filter options
 
@@ -380,7 +382,9 @@ Commands that modify or export messages (`delete`, `move`, `mark`, `export`) sup
 
 `delete` also supports `--trash-folder <NAME>` (default: configured `trash_folder`, or `Trash`) for servers that use a different name (e.g. `Deleted Items`, `[Gmail]/Trash`).
 
-`move` requires `--dest <FOLDER>`; `--to` stays the recipient filter, as in every other command.
+`move` requires `--dest <FOLDER>`; `--to` stays the recipient filter, as in every other command. Add `--create-dest` to create the destination folder if it does not exist: no folder is created on `--dry-run`, when `0` messages match, when a requested `--uid` is missing, when a confirmation prompt is declined, or when the existing destination is `\Noselect`. After creating the folder, slashmail re-lists mailboxes to verify it is selectable before moving messages, and `move --json` includes `"created_destination": true` only when the folder was created.
+
+`folder create <NAME>` creates an IMAP mailbox on a single account (no confirmation prompt; `--all-accounts`, empty names, and control characters exit `2` before connecting). It supports `--if-not-exists` (succeed with `created: false` and no `CREATE` if the folder already exists), `--dry-run`, and `--json`. Without `--if-not-exists`, an existing folder exits `1` (including under `--dry-run`). If the name already exists as a non-selectable (`\Noselect`) container, `folder create` fails (exit `1`) even with `--if-not-exists`. Non-ASCII names and unescaped `&` are encoded to RFC 3501 modified UTF-7 unless the server enables RFC 6855 `UTF8=ACCEPT`; server namespace prefixes and hierarchy delimiters are not rewritten (for example, pass `Folders/Clients` explicitly on Proton Mail Bridge).
 
 `delete` and `move` require the server to advertise `MOVE` or `UIDPLUS`. Without `MOVE`, messages are copied, flagged `\Deleted`, and removed with `UID EXPUNGE` of exactly those UIDs; other messages already flagged `\Deleted` are never expunged. This fallback is not atomic: if a step fails, slashmail stops and reports it without retrying, including how many messages were already moved or updated. Every mutating command and `export`/`read` refuse to act if the folder's `UIDVALIDITY` changed since the search. Immediately before `delete`, `move`, and `mark` act, slashmail asks the server which searched messages still exist; their receipts count only those and report any another client removed in the meantime.
 
