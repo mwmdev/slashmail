@@ -63,10 +63,10 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `search` | Retrieve messages (sorted newest-first) | `-n/--limit`, `--json` |
 | `read` | Display message content without marking it seen | `-n/--limit` (default `1`), repeatable `--uid UID` (exact messages in `--folder`, caller order; conflicts with `--all-folders`/`--limit`/search filters/`--all-accounts`), `--json` |
 | `count` | Fast count without fetching content | `--json` |
-| `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes` |
-| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes` |
-| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
-| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes` |
+| `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes`, `--json` |
+| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes`, `--json` |
+| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes`, `--json` |
+| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes`, `--json` |
 | `status` | Per-folder message stats | `--json` |
 | `quota` | Mailbox capacity usage (on `--all-accounts`, warns and skips servers lacking `QUOTA`) | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
@@ -75,6 +75,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 
 - **Always `--dry-run` first** for delete, move, and bulk mark operations. Show the user what will be affected before executing.
 - **Never pass `--yes` to delete, move, or mark** without showing the matching dry-run results to the user first and getting confirmation.
+- **On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run`** (it never implies `--yes` and exits `2` before config or network I/O otherwise); prefer `--dry-run --json` first when inspecting programmatically.
 - **Preview exports with `export --dry-run`** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
 - **Prefer exact `--uid` with explicit `--folder` after `search --json` or `read --uid`.** When deleting, moving, marking, or exporting specific messages already identified by `search --json` or `read --uid`, pass repeatable `--uid UID` and explicit `--folder FOLDER` instead of reconstructing search filters. `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, deduplicates repeated UIDs, and aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing in that folder. `--all-accounts` remains unsupported on `delete`, `move`, `mark`, and `export`.
 - **Use `--limit`** when the user asks for "recent" or "latest" messages to avoid fetching everything.
@@ -148,7 +149,12 @@ With `--json`, `draft` and `reply` print one object with `account` (the account 
 - `read --json` returns an array of objects with optional `account` (present when a named account is used), non-null `folder`, `uid`, `message_id` (or `null`), `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/`subject`, `timestamp`, `seen`/`answered`/`flagged`, decoded `body`, and `attachments` (`part`, `filename`, `content_type`, `size` in bytes or `null`). Pass a `part` to `attachments --save --part`.
 - `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups with `--message-id ID`, `--all-folders --thread ROOT_ID` (passing `references[0]` or the first message's `message_id`), and `--unanswered` server-side rather than filtering JSON client-side.
 - `count --json` returns `{"folder": "...", "count": N}` (direct/legacy single-folder), `{"folders": [{"folder": "...", "count": N}, ...], "total": N}` (direct/legacy `--all-folders`), `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}` (named account single-folder), or `{"accounts": [{"account": "...", "folders": [...], "total": N}], "total": N}` (named account `--all-folders`).
-- `attachments --json` returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
+- `attachments --json` (without `--save`) returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
+- Action receipts (`--json` on `delete`, `move`, `mark`, `export`, and `attachments --save`) print one compact JSON object to stdout, omit `account` for direct/legacy connections, keep raw server folder names (including modified UTF-7), filenames, and paths unsanitized, emit valid `0`-count receipts on zero matches, and suppress stdout tables/prose/`report_vanished` (runtime errors print sanitized stderr and exit `1` with empty stdout). On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run` (exit `2` before config or network I/O otherwise):
+  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `mark`: `{"action":"mark","account"?:string,"dry_run":bool,"flags":["read"|"unread"|"flagged"|"unflagged"],"matched":N,"updated":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `export`: `{"action":"export","account"?:string,"dry_run":bool,"output_dir":string,"force":bool,"matched":N,"exported":N,"skipped":N,"vanished":N,"files":[{"folder":string,"uid":N,"path":string,"status":"planned"|"exported"|"skipped"}]}`
+  - `attachments --save`: `{"action":"save_attachments","account"?:string,"folder":string,"uid":N,"dry_run":bool,"output_dir":string,"force":bool,"saved":N,"files":[{"part":string,"filename":string,"path":string,"size":N}]}`
 - `status --json` returns an array of objects with optional `account` (for named accounts), `folder`, `messages`, `unseen`, and `recent` (`u32` or `null` when unknown).
 - `quota --json` returns an array of objects with optional `account` (for named accounts), `resource`, `used`, and `limit` (`STORAGE` values are in KiB).
 - Never pass an empty text filter (for example an unset variable as `--from`); slashmail rejects it rather than matching every message.
@@ -162,8 +168,8 @@ With `--json`, `draft` and `reply` print one object with `account` (the account 
 ## Received Attachment Rules
 
 - Select one account, source `--folder` (default: the account's configured default folder), and positive source UID. The `attachments` command does not support `--all-accounts`.
-- Listing is the default and does not mark the message as seen. Add `--json` only for machine-readable metadata; it conflicts with `--save`.
-- Add `--save` to write all declared attachments, or repeat `--part PART` to save specific canonical MIME part IDs such as `2` or `2.1`. `--part`, `--output-dir`, `--force`, and `--dry-run` require `--save`. Add `--dry-run` with `--save` to preview without writing files.
+- Listing is the default and does not mark the message as seen. Add `--json` for machine-readable metadata (an array), or combine `--save --json` (and optionally `--dry-run`) for a structured save receipt object (`action: "save_attachments"`).
+- Add `--save` to write all declared attachments, or repeat `--part PART` to save specific canonical MIME part IDs such as `2` or `2.1`. `--part`, `--output-dir`, `--force`, and `--dry-run` require `--save`. Add `--dry-run` with `--save` to preview without writing files (including `--save --dry-run --json`).
 - Prefer an explicit `--output-dir`; otherwise files are written to the current directory. Slashmail creates the output directory when needed.
 - Slashmail sanitizes filenames, resolves same-message name collisions deterministically, and refuses existing destinations unless `--force` is supplied. With `--force`, it replaces regular files or symlinks but rejects other filesystem objects.
 - Only MIME parts declared as attachments are exposed. Inline/CID parts and attachments nested inside another attached message are not extracted.

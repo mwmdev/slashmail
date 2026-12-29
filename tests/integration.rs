@@ -3069,3 +3069,219 @@ fn cli_export_keeps_collision_prone_folders_distinct_and_private() {
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
     session.logout().unwrap();
 }
+
+#[test]
+fn cli_action_commands_emit_json_receipts_for_dry_run_and_apply() {
+    let owner = unique_user();
+    let mut session = imap_connect(&owner);
+    session.test_create_mailbox("Archive").unwrap();
+    session.test_create_mailbox("Trash").unwrap();
+
+    send_email(&owner, "Receipt Mark", "mark body");
+    send_email(&owner, "Receipt Move", "move body");
+    send_email(&owner, "Receipt Delete", "delete body");
+    send_email_with_attachments(
+        &owner,
+        "Receipt Attachments",
+        "att body",
+        &[("note.txt", b"hello")],
+    );
+    wait_for_delivery(&owner, 4);
+
+    let dir = tempfile::tempdir().unwrap();
+    let run_json = |args: &[&str]| -> serde_json::Value {
+        let mut command = personal_cmd(&owner, dir.path());
+        command.args(args);
+        let out = assert_cmd_success(command.output().unwrap());
+        serde_json::from_str(out.trim()).unwrap_or_else(|e| panic!("invalid JSON {e}: {out}"))
+    };
+
+    // Find UID of the attachment message via search --json.
+    let rows = run_json(&["search", "--subject", "Receipt Attachments", "--json"]);
+    let att_uid = rows[0]["uid"].as_u64().unwrap().to_string();
+
+    // attachments --save --dry-run --json / --save --json
+    let att_dir = dir.path().join("atts");
+    let att_dir_str = att_dir.to_str().unwrap();
+    let att_dry = run_json(&[
+        "attachments",
+        &att_uid,
+        "--save",
+        "--dry-run",
+        "--json",
+        "-o",
+        att_dir_str,
+    ]);
+    assert!(!att_dir.exists());
+    assert_eq!(att_dry["action"], "save_attachments");
+    assert_eq!(att_dry["account"], "personal");
+    assert_eq!(att_dry["folder"], "INBOX");
+    assert_eq!(att_dry["dry_run"], true);
+    assert_eq!(att_dry["saved"], 0);
+    assert_eq!(att_dry["files"].as_array().unwrap().len(), 1);
+    assert_eq!(att_dry["files"][0]["filename"], "note.txt");
+    assert_eq!(att_dry["files"][0]["size"], 5);
+
+    let att_saved = run_json(&[
+        "attachments",
+        &att_uid,
+        "--save",
+        "--json",
+        "-o",
+        att_dir_str,
+    ]);
+    assert_eq!(att_saved["action"], "save_attachments");
+    assert_eq!(att_saved["dry_run"], false);
+    assert_eq!(att_saved["saved"], 1);
+    assert_eq!(
+        std::fs::read(att_saved["files"][0]["path"].as_str().unwrap()).unwrap(),
+        b"hello"
+    );
+
+    // export --dry-run --json / --yes --json
+    let exp_dir = dir.path().join("exp");
+    let exp_dir_str = exp_dir.to_str().unwrap();
+    let exp_dry = run_json(&[
+        "export",
+        "--subject",
+        "Receipt Mark",
+        "-o",
+        exp_dir_str,
+        "--dry-run",
+        "--json",
+    ]);
+    assert!(!exp_dir.exists());
+    assert_eq!(exp_dry["action"], "export");
+    assert_eq!(exp_dry["account"], "personal");
+    assert_eq!(exp_dry["dry_run"], true);
+    assert_eq!(exp_dry["matched"], 1);
+    assert_eq!(exp_dry["exported"], 0);
+    assert_eq!(exp_dry["skipped"], 0);
+    assert_eq!(exp_dry["vanished"], 0);
+    assert_eq!(exp_dry["files"][0]["status"], "planned");
+
+    let exp_yes = run_json(&[
+        "export",
+        "--subject",
+        "Receipt Mark",
+        "-o",
+        exp_dir_str,
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(exp_yes["action"], "export");
+    assert_eq!(exp_yes["dry_run"], false);
+    assert_eq!(exp_yes["matched"], 1);
+    assert_eq!(exp_yes["exported"], 1);
+    assert_eq!(exp_yes["skipped"], 0);
+    assert_eq!(exp_yes["vanished"], 0);
+    assert_eq!(exp_yes["files"][0]["status"], "exported");
+    assert!(Path::new(exp_yes["files"][0]["path"].as_str().unwrap()).is_file());
+
+    // mark --dry-run --json / --yes --json
+    let mark_dry = run_json(&[
+        "mark",
+        "--subject",
+        "Receipt Mark",
+        "--read",
+        "--set-flagged",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(mark_dry["action"], "mark");
+    assert_eq!(mark_dry["account"], "personal");
+    assert_eq!(mark_dry["dry_run"], true);
+    assert_eq!(mark_dry["flags"], serde_json::json!(["read", "flagged"]));
+    assert_eq!(mark_dry["matched"], 1);
+    assert_eq!(mark_dry["updated"], 0);
+    assert_eq!(mark_dry["vanished"], 0);
+
+    let mark_yes = run_json(&[
+        "mark",
+        "--subject",
+        "Receipt Mark",
+        "--read",
+        "--set-flagged",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(mark_yes["action"], "mark");
+    assert_eq!(mark_yes["dry_run"], false);
+    assert_eq!(mark_yes["matched"], 1);
+    assert_eq!(mark_yes["updated"], 1);
+    assert_eq!(mark_yes["vanished"], 0);
+    assert_eq!(mark_yes["messages"].as_array().unwrap().len(), 1);
+
+    // move --dry-run --json / --yes --json
+    let move_dry = run_json(&[
+        "move",
+        "--subject",
+        "Receipt Move",
+        "--dest",
+        "Archive",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(move_dry["action"], "move");
+    assert_eq!(move_dry["account"], "personal");
+    assert_eq!(move_dry["dry_run"], true);
+    assert_eq!(move_dry["destination"], "Archive");
+    assert_eq!(move_dry["matched"], 1);
+    assert_eq!(move_dry["moved"], 0);
+    assert_eq!(move_dry["vanished"], 0);
+
+    let move_yes = run_json(&[
+        "move",
+        "--subject",
+        "Receipt Move",
+        "--dest",
+        "Archive",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(move_yes["action"], "move");
+    assert_eq!(move_yes["dry_run"], false);
+    assert_eq!(move_yes["destination"], "Archive");
+    assert_eq!(move_yes["matched"], 1);
+    assert_eq!(move_yes["moved"], 1);
+    assert_eq!(move_yes["vanished"], 0);
+
+    // delete --dry-run --json / --yes --json
+    let del_dry = run_json(&[
+        "delete",
+        "--subject",
+        "Receipt Delete",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(del_dry["action"], "delete");
+    assert_eq!(del_dry["account"], "personal");
+    assert_eq!(del_dry["dry_run"], true);
+    assert_eq!(del_dry["destination"], "Trash");
+    assert_eq!(del_dry["matched"], 1);
+    assert_eq!(del_dry["moved"], 0);
+    assert_eq!(del_dry["vanished"], 0);
+
+    let del_yes = run_json(&["delete", "--subject", "Receipt Delete", "--yes", "--json"]);
+    assert_eq!(del_yes["action"], "delete");
+    assert_eq!(del_yes["dry_run"], false);
+    assert_eq!(del_yes["destination"], "Trash");
+    assert_eq!(del_yes["matched"], 1);
+    assert_eq!(del_yes["moved"], 1);
+    assert_eq!(del_yes["vanished"], 0);
+
+    // Confirm GreenMail mailbox state reflects applied move & delete.
+    assert_eq!(
+        search::search(&mut session, &mut default_criteria("Archive"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        search::search(&mut session, &mut default_criteria("Trash"))
+            .unwrap()
+            .len(),
+        1
+    );
+    session.logout().unwrap();
+}

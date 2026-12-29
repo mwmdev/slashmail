@@ -227,8 +227,8 @@ struct AttachmentsArgs {
     #[arg(short, long)]
     folder: Option<String>,
 
-    /// Print attachment metadata as JSON
-    #[arg(long, conflicts_with = "save")]
+    /// Output metadata or save receipt as JSON
+    #[arg(long)]
     json: bool,
 
     /// Save attachments instead of listing them
@@ -248,7 +248,7 @@ struct AttachmentsArgs {
     force: bool,
 
     /// Show what would be saved without writing files
-    #[arg(long, requires = "save", conflicts_with = "json")]
+    #[arg(long, requires = "save")]
     dry_run: bool,
 }
 
@@ -428,6 +428,10 @@ struct DeleteArgs {
     /// Show what would be deleted without acting
     #[arg(long)]
     dry_run: bool,
+
+    /// Output result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Parser)]
@@ -458,6 +462,10 @@ struct MoveArgs {
     /// Show what would be moved without acting
     #[arg(long)]
     dry_run: bool,
+
+    /// Output result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Parser)]
@@ -492,6 +500,10 @@ struct ExportArgs {
     /// Show what would be exported without writing files
     #[arg(long)]
     dry_run: bool,
+
+    /// Output result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Parser)]
@@ -540,6 +552,10 @@ struct MarkArgs {
     /// Show what would be changed without acting
     #[arg(long)]
     dry_run: bool,
+
+    /// Output result as JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Parser)]
@@ -939,12 +955,12 @@ fn source_folder(
     })
 }
 
-/// The source message's raw bytes and its folder's terminal form.
+/// The source message's raw folder name, terminal folder name, and raw bytes.
 fn fetch_source_message(
     session: &mut connection::ImapSession,
     folder: &str,
     uid: u32,
-) -> Result<(String, Vec<u8>)> {
+) -> Result<(String, String, Vec<u8>)> {
     let (folder, safe_folder) = source_folder(session, folder)?;
     let mut mailbox = session
         .examine_source(&folder)
@@ -955,7 +971,11 @@ fn fetch_source_message(
         .map_err(|_| {
             anyhow::anyhow!("Failed to fetch source message UID {uid} from '{safe_folder}'")
         })?;
-    Ok((safe_folder, draft::require_exact_source(messages, uid)?))
+    Ok((
+        folder.into_inner(),
+        safe_folder,
+        draft::require_exact_source(messages, uid)?,
+    ))
 }
 
 fn draft_receipt(
@@ -1090,7 +1110,7 @@ fn cmd_reply(account: &config::ResolvedAccount, args: &ReplyArgs) -> Result<()> 
     let mut session = factory.connect()?;
     let folder = resolve_drafts_folder(&mut session, account, args.drafts_folder.as_deref())?;
     let source_folder = args.folder.as_deref().unwrap_or(&account.default_folder);
-    let (_, source) = fetch_source_message(&mut session, source_folder, args.uid)?;
+    let (_, _, source) = fetch_source_message(&mut session, source_folder, args.uid)?;
     let composed = draft::compose_reply_draft_with_attachments(
         draft::ReplyDraftInput {
             sender,
@@ -1114,18 +1134,23 @@ fn cmd_attachments(
     session: &mut connection::ImapSession,
     args: &AttachmentsArgs,
     default_folder: &str,
+    account_name: Option<&str>,
 ) -> Result<()> {
     let folder = args.folder.as_deref().unwrap_or(default_folder);
     let sp = display::spinner(&format!("Inspecting attachments for UID {}...", args.uid));
-    let attachments =
-        fetch_source_message(session, folder, args.uid).and_then(|(shown, raw)| {
-            attachment::attachments_from_message(&raw, if args.save { &args.part } else { &[] })
-                .with_context(|| {
-                    format!(
-                        "Failed to inspect attachments for UID {} in '{}'",
-                        args.uid, shown
-                    )
-                })
+    let (raw_folder, attachments) =
+        fetch_source_message(session, folder, args.uid).and_then(|(raw_folder, shown, raw)| {
+            let attachments = attachment::attachments_from_message(
+                &raw,
+                if args.save { &args.part } else { &[] },
+            )
+            .with_context(|| {
+                format!(
+                    "Failed to inspect attachments for UID {} in '{}'",
+                    args.uid, shown
+                )
+            })?;
+            Ok((raw_folder, attachments))
         })?;
     sp.finish();
 
@@ -1140,17 +1165,50 @@ fn cmd_attachments(
         return Ok(());
     }
 
-    if attachments.is_empty() && args.part.is_empty() {
-        println!("No attachments found.");
-        return Ok(());
-    }
-
     let output_dir = args
         .output_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
+    if attachments.is_empty() && args.part.is_empty() {
+        if args.json {
+            println!(
+                "{}",
+                attachment::render_save_attachments_json(
+                    account_name,
+                    &raw_folder,
+                    args.uid,
+                    args.dry_run,
+                    &output_dir,
+                    args.force,
+                    0,
+                    &[],
+                )?
+            );
+        } else {
+            println!("No attachments found.");
+        }
+        return Ok(());
+    }
+
     if args.dry_run {
+        if args.json {
+            let planned = attachment::plan_attachments(&attachments, &args.part, &output_dir)?;
+            println!(
+                "{}",
+                attachment::render_save_attachments_json(
+                    account_name,
+                    &raw_folder,
+                    args.uid,
+                    true,
+                    &output_dir,
+                    args.force,
+                    0,
+                    &planned,
+                )?
+            );
+            return Ok(());
+        }
         if let Some(table) = attachment::render_attachment_table(&attachments) {
             println!("{table}");
         }
@@ -1170,8 +1228,24 @@ fn cmd_attachments(
     }
 
     let saved = attachment::save_attachments(&attachments, &args.part, &output_dir, args.force)?;
-    for receipt in &saved {
-        println!("{}", attachment::render_saved_receipt(receipt));
+    if args.json {
+        println!(
+            "{}",
+            attachment::render_save_attachments_json(
+                account_name,
+                &raw_folder,
+                args.uid,
+                false,
+                &output_dir,
+                args.force,
+                saved.len(),
+                &saved,
+            )?
+        );
+    } else {
+        for receipt in &saved {
+            println!("{}", attachment::render_saved_receipt(receipt));
+        }
     }
     Ok(())
 }
@@ -1626,6 +1700,19 @@ fn cmd_status_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Resu
     report_account_failures(&failures, accounts.len())
 }
 
+fn json_path_string(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow::anyhow!("--output-dir must be valid UTF-8 when --json is set"))
+}
+
+fn validate_json_output_dir(output_dir: Option<&Path>) -> Result<()> {
+    if let Some(dir) = output_dir {
+        json_path_string(dir)?;
+    }
+    Ok(())
+}
+
 fn cmd_export(
     session: &mut connection::ImapSession,
     args: &ExportArgs,
@@ -1644,19 +1731,73 @@ fn cmd_export(
         }
     }
 
-    if messages.is_empty() {
-        println!("No messages found.");
-        return Ok(());
-    }
-
-    display::display_messages_with_folder(&messages, criteria.all_folders);
-
     let out_dir = args
         .output_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
 
+    if messages.is_empty() {
+        if args.json {
+            let receipt = export::ExportReceipt {
+                action: "export".to_string(),
+                account: account_name.map(str::to_string),
+                dry_run: args.dry_run,
+                output_dir: json_path_string(&out_dir)?,
+                force: args.force,
+                matched: 0,
+                exported: 0,
+                skipped: 0,
+                vanished: 0,
+                files: Vec::new(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize export receipt as JSON")?
+            );
+            return Ok(());
+        }
+        println!("No messages found.");
+        return Ok(());
+    }
+
+    if !args.json {
+        display::display_messages_with_folder(&messages, criteria.all_folders);
+    }
+
     if args.dry_run {
+        if args.json {
+            let output_dir = json_path_string(&out_dir)?;
+            let planned = export::plan_export_entries(&messages, &criteria.folder, &out_dir)?;
+            let matched = planned.len();
+            let mut files = Vec::with_capacity(matched);
+            for (folder, uid, path) in planned {
+                files.push(export::ExportFileReceipt {
+                    folder,
+                    uid,
+                    path: json_path_string(&path)?,
+                    status: export::ExportFileStatus::Planned,
+                });
+            }
+            let receipt = export::ExportReceipt {
+                action: "export".to_string(),
+                account: account_name.map(str::to_string),
+                dry_run: true,
+                output_dir,
+                force: args.force,
+                matched,
+                exported: 0,
+                skipped: 0,
+                vanished: 0,
+                files,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize export receipt as JSON")?
+            );
+            return Ok(());
+        }
         let planned = export::plan_export_paths(&messages, &criteria.folder, &out_dir)?;
         let safe_dir = display::sanitize_terminal_field(&out_dir.display().to_string());
         for path in &planned {
@@ -1696,16 +1837,33 @@ fn cmd_export(
     }
 
     let sp = display::spinner("Exporting...");
-    let (exported, skipped) =
-        export::export_messages(session, &messages, &criteria.folder, &out_dir, args.force)?;
+    let receipt = export::export_messages_with_receipt(
+        session,
+        &messages,
+        &criteria.folder,
+        &out_dir,
+        args.force,
+        args.json,
+        account_name,
+    )?;
     sp.finish();
 
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string(&receipt)
+                .context("Failed to serialize export receipt as JSON")?
+        );
+        return Ok(());
+    }
+
     print!(
-        "Exported {exported} message(s) to {}",
+        "Exported {} message(s) to {}",
+        receipt.exported,
         display::sanitize_terminal_field(&out_dir.display().to_string())
     );
-    if skipped > 0 {
-        print!(" ({skipped} skipped, already exported)");
+    if receipt.skipped > 0 {
+        print!(" ({} skipped, already exported)", receipt.skipped);
     }
     println!();
     Ok(())
@@ -1758,6 +1916,36 @@ fn mark_action_desc(read: bool, unread: bool, flagged: bool, unflagged: bool) ->
     actions.join(" + ")
 }
 
+#[derive(serde::Serialize)]
+struct MarkReceipt {
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    dry_run: bool,
+    flags: Vec<&'static str>,
+    matched: usize,
+    updated: usize,
+    vanished: usize,
+    messages: Vec<delete::ActionMessage>,
+}
+
+fn mark_flag_names(read: bool, unread: bool, flagged: bool, unflagged: bool) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if read {
+        flags.push("read");
+    }
+    if unread {
+        flags.push("unread");
+    }
+    if flagged {
+        flags.push("flagged");
+    }
+    if unflagged {
+        flags.push("unflagged");
+    }
+    flags
+}
+
 fn cmd_mark(
     session: &mut connection::ImapSession,
     args: &MarkArgs,
@@ -1778,17 +1966,59 @@ fn cmd_mark(
         }
     }
 
+    let flags = mark_flag_names(args.read, args.unread, args.set_flagged, args.clear_flagged);
+    let planned_messages = delete::action_messages(&messages, &criteria.folder);
+
     if messages.is_empty() {
+        if args.json {
+            let receipt = MarkReceipt {
+                action: "mark",
+                account: account_name.map(str::to_string),
+                dry_run: args.dry_run,
+                flags,
+                matched: 0,
+                updated: 0,
+                vanished: 0,
+                messages: Vec::new(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize mark receipt as JSON")?
+            );
+            return Ok(());
+        }
         println!("No messages match the criteria.");
         return Ok(());
     }
 
-    display::display_messages_with_folder(&messages, criteria.all_folders);
+    if !args.json {
+        display::display_messages_with_folder(&messages, criteria.all_folders);
+    }
 
     let action_desc =
         mark_action_desc(args.read, args.unread, args.set_flagged, args.clear_flagged);
 
     if args.dry_run {
+        if args.json {
+            let matched = planned_messages.len();
+            let receipt = MarkReceipt {
+                action: "mark",
+                account: account_name.map(str::to_string),
+                dry_run: true,
+                flags,
+                matched,
+                updated: 0,
+                vanished: 0,
+                messages: planned_messages,
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&receipt)
+                    .context("Failed to serialize mark receipt as JSON")?
+            );
+            return Ok(());
+        }
         println!(
             "Dry run: would {action_desc} {} message(s).",
             messages.len()
@@ -1816,6 +2046,7 @@ fn cmd_mark(
     let sp = display::spinner("Updating flags...");
 
     let mut total = 0usize;
+    let mut acted: std::collections::HashSet<(String, u32)> = std::collections::HashSet::new();
     let mut update_groups = || -> Result<()> {
         for (folder, (uid_validity, uids)) in &groups {
             // `partly` counts messages in the failing batch that already
@@ -1848,12 +2079,41 @@ fn cmd_mark(
                     }
                     total += count;
                 }
+                acted.extend(
+                    present
+                        .into_iter()
+                        .map(|uid| (folder.as_str().to_string(), uid)),
+                );
             }
         }
         Ok(())
     };
     update_groups()?;
     sp.finish();
+
+    if args.json {
+        let matched = planned_messages.len();
+        let updated_messages: Vec<delete::ActionMessage> = planned_messages
+            .into_iter()
+            .filter(|m| acted.contains(&(m.folder.clone(), m.uid)))
+            .collect();
+        let updated = updated_messages.len();
+        let receipt = MarkReceipt {
+            action: "mark",
+            account: account_name.map(str::to_string),
+            dry_run: false,
+            flags,
+            matched,
+            updated,
+            vanished: matched.saturating_sub(updated),
+            messages: updated_messages,
+        };
+        println!(
+            "{}",
+            serde_json::to_string(&receipt).context("Failed to serialize mark receipt as JSON")?
+        );
+        return Ok(());
+    }
 
     println!("Updated {total} message(s).");
     display::report_vanished(messages.len(), total);
@@ -2428,6 +2688,9 @@ fn validate_cli_usage(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Commands::Attachments(args) => {
+            if args.json && args.save {
+                validate_json_output_dir(args.output_dir.as_deref())?;
+            }
             if let Some(folder) = &args.folder {
                 search::validate_folder_name(folder)?;
             }
@@ -2436,6 +2699,9 @@ fn validate_cli_usage(cli: &Cli) -> Result<()> {
         Commands::Search(args) => validate_filter_args(&args.filter),
         Commands::Read(args) => validate_filter_args(&args.filter),
         Commands::Delete(args) => {
+            if args.json && !args.yes && !args.dry_run {
+                bail!("--json requires --yes or --dry-run");
+            }
             validate_filter_args(&args.filter)?;
             if let Some(folder) = &args.trash_folder {
                 search::validate_folder_name(folder)?;
@@ -2443,12 +2709,28 @@ fn validate_cli_usage(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Commands::Move(args) => {
+            if args.json && !args.yes && !args.dry_run {
+                bail!("--json requires --yes or --dry-run");
+            }
             validate_filter_args(&args.filter)?;
             search::validate_folder_name(&args.dest)?;
             Ok(())
         }
-        Commands::Export(args) => validate_filter_args(&args.filter),
-        Commands::Mark(args) => validate_filter_args(&args.filter),
+        Commands::Export(args) => {
+            if args.json && !args.yes && !args.dry_run {
+                bail!("--json requires --yes or --dry-run");
+            }
+            if args.json {
+                validate_json_output_dir(args.output_dir.as_deref())?;
+            }
+            validate_filter_args(&args.filter)
+        }
+        Commands::Mark(args) => {
+            if args.json && !args.yes && !args.dry_run {
+                bail!("--json requires --yes or --dry-run");
+            }
+            validate_filter_args(&args.filter)
+        }
         Commands::Count(args) => validate_filter_args(&args.filter),
         Commands::Quota(_)
         | Commands::Status(_)
@@ -2538,7 +2820,12 @@ fn run() -> Result<()> {
         Commands::Attachments(args) => {
             let account = &accounts[0];
             with_account_session(account, |session| {
-                cmd_attachments(session, args, &account.default_folder)
+                cmd_attachments(
+                    session,
+                    args,
+                    &account.default_folder,
+                    account.name.as_deref(),
+                )
             })
         }
         Commands::Search(args) => cmd_search_accounts(&accounts, args),
@@ -2552,14 +2839,23 @@ fn run() -> Result<()> {
                     .trash_folder
                     .as_deref()
                     .unwrap_or(&account.trash_folder);
-                delete::delete_with_account(
+                if let Some(receipt) = delete::search_and_move_with_receipt(
                     session,
                     &mut criteria,
                     trash,
+                    "delete",
                     args.yes,
                     args.dry_run,
+                    args.json,
                     account.name.as_deref(),
-                )
+                )? {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&receipt)
+                            .context("Failed to serialize delete receipt as JSON")?
+                    );
+                }
+                Ok(())
             })
         }
         Commands::Move(args) => {
@@ -2567,14 +2863,23 @@ fn run() -> Result<()> {
             with_account_session(account, |session| {
                 let mut criteria = args.filter.to_criteria(args.limit, &account.default_folder);
                 criteria.uids = args.uid.clone();
-                delete::search_and_move_with_account(
+                if let Some(receipt) = delete::search_and_move_with_receipt(
                     session,
                     &mut criteria,
                     &args.dest,
+                    "move",
                     args.yes,
                     args.dry_run,
+                    args.json,
                     account.name.as_deref(),
-                )
+                )? {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&receipt)
+                            .context("Failed to serialize move receipt as JSON")?
+                    );
+                }
+                Ok(())
             })
         }
         Commands::Export(args) => {
@@ -3328,9 +3633,31 @@ mod tests {
 
     #[test]
     fn attachments_clap_enforces_conflicts_and_save_only_flags() {
-        assert!(
-            Cli::try_parse_from(["slashmail", "attachments", "--json", "--save", "42"]).is_err()
-        );
+        let cli =
+            Cli::try_parse_from(["slashmail", "attachments", "--json", "--save", "42"]).unwrap();
+        let Commands::Attachments(args) = cli.command else {
+            panic!("expected attachments command")
+        };
+        assert!(args.json);
+        assert!(args.save);
+        assert!(!args.dry_run);
+
+        let cli = Cli::try_parse_from([
+            "slashmail",
+            "attachments",
+            "--json",
+            "--save",
+            "--dry-run",
+            "42",
+        ])
+        .unwrap();
+        let Commands::Attachments(args) = cli.command else {
+            panic!("expected attachments command")
+        };
+        assert!(args.json);
+        assert!(args.save);
+        assert!(args.dry_run);
+
         for flag in ["--part", "--output-dir"] {
             assert!(
                 Cli::try_parse_from(["slashmail", "attachments", flag, "1", "42"]).is_err(),
@@ -3338,6 +3665,10 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["slashmail", "attachments", "--force", "42"]).is_err());
+        assert!(Cli::try_parse_from(["slashmail", "attachments", "--dry-run", "42"]).is_err());
+        assert!(
+            Cli::try_parse_from(["slashmail", "attachments", "--json", "--dry-run", "42"]).is_err()
+        );
     }
 
     #[test]
@@ -3695,6 +4026,102 @@ mod tests {
             let cli = Cli::try_parse_from(&args).unwrap();
             let err = validate_cli_usage(&cli).unwrap_err();
             assert!(err.downcast_ref::<UsageError>().is_some(), "{args:?}");
+        }
+        for args in [
+            vec!["slashmail", "delete", "--json"],
+            vec!["slashmail", "move", "--dest", "Archive", "--json"],
+            vec!["slashmail", "mark", "--read", "--json"],
+            vec!["slashmail", "export", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let err = validate_cli_usage(&cli).unwrap_err();
+            assert!(err.downcast_ref::<UsageError>().is_some(), "{args:?}");
+            assert!(
+                err.to_string()
+                    .contains("--json requires --yes or --dry-run"),
+                "{args:?}: {err}"
+            );
+        }
+        for args in [
+            vec!["slashmail", "delete", "--json", "--yes"],
+            vec!["slashmail", "delete", "--json", "--dry-run"],
+            vec!["slashmail", "delete", "--json", "--yes", "--dry-run"],
+            vec!["slashmail", "move", "--dest", "Archive", "--json", "--yes"],
+            vec![
+                "slashmail",
+                "move",
+                "--dest",
+                "Archive",
+                "--json",
+                "--dry-run",
+            ],
+            vec![
+                "slashmail",
+                "move",
+                "--dest",
+                "Archive",
+                "--json",
+                "--yes",
+                "--dry-run",
+            ],
+            vec!["slashmail", "mark", "--read", "--json", "--yes"],
+            vec!["slashmail", "mark", "--read", "--json", "--dry-run"],
+            vec![
+                "slashmail",
+                "mark",
+                "--read",
+                "--json",
+                "--yes",
+                "--dry-run",
+            ],
+            vec!["slashmail", "export", "--json", "--yes"],
+            vec!["slashmail", "export", "--json", "--dry-run"],
+            vec!["slashmail", "export", "--json", "--yes", "--dry-run"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(validate_cli_usage(&cli).is_ok(), "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_cli_usage_rejects_non_utf8_output_dir_only_with_json() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad = OsString::from_vec(vec![b'o', b'u', b't', 0xff]);
+        let make = |parts: &[&str]| -> Vec<OsString> {
+            let mut v: Vec<OsString> = parts.iter().map(OsString::from).collect();
+            v.push(bad.clone());
+            v
+        };
+
+        for args in [
+            make(&["slashmail", "export", "--yes", "--json", "-o"]),
+            make(&["slashmail", "export", "--dry-run", "--json", "-o"]),
+            make(&["slashmail", "attachments", "1", "--save", "--json", "-o"]),
+            make(&[
+                "slashmail",
+                "attachments",
+                "1",
+                "--save",
+                "--dry-run",
+                "--json",
+                "-o",
+            ]),
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            let err = validate_cli_usage(&cli).unwrap_err();
+            assert!(err.downcast_ref::<UsageError>().is_some(), "{args:?}");
+            assert!(err.to_string().contains("UTF-8"), "{args:?}: {err}");
+        }
+
+        for args in [
+            make(&["slashmail", "export", "--yes", "-o"]),
+            make(&["slashmail", "attachments", "1", "--save", "-o"]),
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap();
+            assert!(validate_cli_usage(&cli).is_ok(), "{args:?}");
         }
     }
 

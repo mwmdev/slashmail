@@ -9,7 +9,7 @@ Email interaction via the `slashmail` CLI, an IMAP client.
 
 **Prerequisites**: Verify `slashmail` is installed with `command -v slashmail`. If not found, install from https://github.com/mwmdev/slashmail (Rust binary — `cargo install slashmail` or download from releases). Before drafting, run `slashmail draft --help`; before replying, run `slashmail reply --help`; before listing or saving received attachments, run `slashmail attachments --help`. If the required command or documented flag is unavailable, stop, report that the installed binary is stale, and suggest upgrading from a release or with Cargo. Do not substitute an arbitrary development build.
 
-**Configuration**: Config file location is OS-dependent (Linux: `~/.config/slashmail/config.toml`, macOS: `~/Library/Application Support/slashmail/config.toml`, Windows: `%APPDATA%\slashmail\config.toml`). Direct/legacy connections use `SLASHMAIL_PASS`. Named accounts define `pass_env` and can be selected with `--account NAME`. Only `search`, `read`, `count`, `status`, and `quota` support `--all-accounts`.
+**Configuration**: Config file location is OS-dependent (Linux: `~/.config/slashmail/config.toml`, macOS: `~/Library/Application Support/slashmail/config.toml`, Windows: `%APPDATA%\slashmail\config.toml`). Direct/legacy connections use `SLASHMAIL_PASS`. Named accounts define `pass_env` and can be selected with `--account NAME`. Only `search`, `read`, `count`, `status`, and `quota` support `--all-accounts`. Across multiple accounts, `--all-accounts` continues past per-account failures, prints healthy accounts on stdout (preserving existing `--json` schemas and omitting failed accounts from `count --json`), writes errors to stderr, and exits `1` (empty stdout if all fail); `quota --all-accounts` warns on stderr and skips accounts lacking `QUOTA` (exit `0` if at least one account supports `QUOTA` and no other account fails).
 
 **First-time setup**: If no config file exists, set slashmail up for the user:
 1. Ask for their email address and provider. Write `config.toml` with `host`, `tls = true`, and `user` (Gmail `imap.gmail.com`; Yahoo `imap.mail.yahoo.com`; iCloud `imap.mail.me.com`; Proton Bridge `host = "127.0.0.1"`, `port = 1143`, no TLS). Outlook.com and Microsoft 365 no longer accept passwords over IMAP and slashmail has no OAuth sign-in, so tell those users their account is not supported yet. Never overwrite an existing config.
@@ -24,9 +24,9 @@ SLASHMAIL_PERSONAL_PASS=your-password
 
 For `draft` and `reply`, credentials must be noninteractive because stdin is exclusively the new message body. A direct/legacy account requires a nonempty `SLASHMAIL_PASS`. A named account must configure `pass_env`, and that variable must be nonempty in the process environment or adjacent `.env`. Slashmail resolves credentials before reading stdin and never prompts for these commands.
 
-Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `host`/`port`/`tls`/`user` cannot coexist with `[[accounts]]`. Optional `sender`, `drafts_folder`, `draft_format` (`"plain"` or `"html"`, default `"plain"`), `trash_folder` (default `Trash`, used by `delete`), and `default_folder` (default `INBOX`) values can be set at the top level or per named account. The account value wins, then the top-level value. If no `sender` is configured, slashmail uses `user` only when it is a valid email mailbox. Draft destination precedence is `--drafts-folder`, resolved account configuration, then exactly one selectable server mailbox marked `\Drafts`.
+Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `host`/`port`/`tls`/`user` cannot coexist with `[[accounts]]`. Optional `timeout` (seconds, `1..=86400`; default `10`s connect / `30`s I/O), `sender`, `drafts_folder`, `draft_format` (`"plain"` or `"html"`, default `"plain"`), `trash_folder` (default `Trash`, used by `delete`), and `default_folder` (default `INBOX`) values can be set at the top level or per named account. The account value wins, then the top-level value (`--timeout` overrides both). If no `sender` is configured, slashmail uses `user` only when it is a valid email mailbox. Draft destination precedence is `--drafts-folder`, resolved account configuration, then exactly one selectable server mailbox marked `\Drafts`.
 
-**Connection options** (global, before or after the subcommand): `--host HOST` (default `127.0.0.1`), `--port PORT` (default 1143 plain, 993 with TLS), `--tls`, `-u/--user USER` (or `SLASHMAIL_USER`), `--config PATH`, `--no-config` (ignore default config file), `--account NAME`, and `--all-accounts`. Plaintext IMAP is refused for every non-loopback host, so pass `--tls` (or set `tls = true`) for any remote server; only loopback servers such as ProtonMail Bridge may use plain TCP.
+**Connection options** (global, before or after the subcommand): `--host HOST` (default `127.0.0.1`), `--port PORT` (default 1143 plain, 993 with TLS), `--tls`, `-u/--user USER` (or `SLASHMAIL_USER`), `--timeout SECONDS` (connect and I/O deadline, `1..=86400`), `--config PATH`, `--no-config` (ignore default config file), `--account NAME`, and `--all-accounts`. Plaintext IMAP is refused for every non-loopback host, so pass `--tls` (or set `tls = true`) for any remote server; only loopback servers such as ProtonMail Bridge may use plain TCP.
 
 ## Filter Options (search and mailbox-operation commands)
 
@@ -46,8 +46,10 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `--larger SIZE` | Minimum size (e.g., `1M`, `500K`) |
 | `--smaller SIZE` | Maximum size (e.g., `1M`, `500K`) |
 | `--flagged` / `--unflagged` | Filter by starred status |
-| `--answered` | Only replied-to messages |
+| `--answered` / `--unanswered` | Filter by replied-to status |
 | `--draft` | Only draft messages |
+| `--message-id ID` | Exact `Message-ID` header match (bare or `<angle-bracketed>`) |
+| `--thread ID` | Messages matching `ID` in `Message-ID`, `In-Reply-To`, or `References` |
 
 `search`, `read` (defaults `-n` to `1`), `delete`, `move`, `export`, and `mark` also accept `-n, --limit N` to cap results (`count` does not accept `-n`/`--limit`). Date formats: `YYYY-MM-DD` or relative (`7d`, `2w`, `3m`, `1y`). All filters combine with AND logic.
 
@@ -56,24 +58,26 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | Command | Description | Extra flags |
 |---------|-------------|-------------|
 | `draft` | Save a new unsent draft; body is read from stdin | repeatable `--to`, `--cc`, `--bcc`, `--attach PATH`; `--subject`, `--html`, `--plain`, `--drafts-folder`, `--json` |
-| `reply UID` | Save an unsent reply-all draft; body is read from stdin | repeatable `--attach PATH`; `--folder`, `--html`, `--plain`, `--no-quote`, `--drafts-folder`, `--json` |
+| `reply UID` | Save an unsent reply draft (reply-all by default); body is read from stdin | `--sender-only`, repeatable `--to`, `--cc`, `--bcc`, `--attach PATH`; `--folder`, `--html`, `--plain`, `--no-quote`, `--drafts-folder`, `--json` |
 | `attachments UID` | List or save received attachments without marking the message seen | `--folder`, `--json`, `--save`, repeatable `--part PART`, `-o DIR`, `--force`, `--dry-run` |
 | `search` | Retrieve messages (sorted newest-first) | `-n/--limit`, `--json` |
-| `read` | Display message content without marking it seen | `-n/--limit` (default `1`), `--uid UID` (exact message in `--folder`; conflicts with `--all-folders`/`--limit`/`--all-accounts`), `--json` |
+| `read` | Display message content without marking it seen | `-n/--limit` (default `1`), repeatable `--uid UID` (exact messages in `--folder`, caller order; conflicts with `--all-folders`/`--limit`/search filters/`--all-accounts`), `--json` |
 | `count` | Fast count without fetching content | `--json` |
-| `delete` | Move to Trash | `-n/--limit`, `--trash-folder NAME`, `--dry-run`, `--yes` |
-| `move` | Move to folder | `-n/--limit`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes` |
-| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
-| `export` | Save as `.eml` files | `-n/--limit`, `-o DIR`, `--force`, `--yes` |
+| `delete` | Move to Trash | `-n/--limit`, repeatable `--uid UID`, `--trash-folder NAME`, `--dry-run`, `--yes`, `--json` |
+| `move` | Move to folder | `-n/--limit`, repeatable `--uid UID`, `--dest FOLDER` (required; `--to` filters by recipient), `--dry-run`, `--yes`, `--json` |
+| `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes`, `--json` |
+| `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes`, `--json` |
 | `status` | Per-folder message stats | `--json` |
-| `quota` | Mailbox capacity usage | `--json` |
+| `quota` | Mailbox capacity usage (on `--all-accounts`, warns and skips servers lacking `QUOTA`) | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
 
 ## Safety Rules
 
 - **Always `--dry-run` first** for delete, move, and bulk mark operations. Show the user what will be affected before executing.
 - **Never pass `--yes` to delete, move, or mark** without showing the matching dry-run results to the user first and getting confirmation.
-- **Preview exports with equivalent `search` filters** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
+- **On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run`** (it never implies `--yes` and exits `2` before config or network I/O otherwise); prefer `--dry-run --json` first when inspecting programmatically.
+- **Preview exports with `export --dry-run`** before using noninteractive `export --yes`. Use `--force` only when the user explicitly authorizes replacing the displayed destination files.
+- **Prefer exact `--uid` with explicit `--folder` after `search --json` or `read --uid`.** When deleting, moving, marking, or exporting specific messages already identified by `search --json` or `read --uid`, pass repeatable `--uid UID` and explicit `--folder FOLDER` instead of reconstructing search filters. `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, deduplicates repeated UIDs, and aborts (exit `1`) before prompting, mutating, or writing files (including under `--dry-run`) if any requested UID is missing in that folder. `--all-accounts` remains unsupported on `delete`, `move`, `mark`, and `export`.
 - **Use `--limit`** when the user asks for "recent" or "latest" messages to avoid fetching everything.
 - **Draft and reply save immediately but never send.** Do not describe a saved draft as sent.
 - **Attach only exact user-authorized paths.** Pass each literal local file path in its own `--attach` occurrence. Never expand globs, search directories, auto-discover files, or substitute a similarly named file.
@@ -86,7 +90,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 - Pipe the new body through stdin. Do not pass it as a positional argument or build raw MIME.
 - Always pass the format explicitly: `--html` when the stdin body is HTML, `--plain` otherwise. Without either flag the account's `draft_format` config applies, which may be HTML.
 - For a new draft, pass at least one `--to`. Each `--to`, `--cc`, or `--bcc` occurrence is exactly one RFC mailbox; repeat flags for multiple recipients instead of comma-splitting.
-- For a reply, select one account, source `--folder` (default: the account's configured default folder), and source UID. Slashmail derives reply-all recipients, subject, and thread headers; there is no sender-only or recipient-override mode.
+- For a reply, select one account, source `--folder` (default: the account's configured default folder), and source UID. Slashmail derives reply-all recipients (excluding the configured sender), `Re:` subject, and thread headers (`In-Reply-To`, `References`) by default. Pass `--sender-only` to reply only to `Reply-To` (if present) or `From` with an empty derived `Cc`. Repeatable `--to`, `--cc`, and `--bcc` (each one RFC mailbox, validated before reading stdin or connecting) compose with `--sender-only`: `--to` replaces derived `To`, `--cc` replaces derived `Cc`, `--bcc` sets `Bcc`, omitted flags keep derived values, and explicit addresses are kept verbatim (allowing self-BCC).
 - Repeat `--attach PATH` for each exact local regular file. Quote paths containing spaces or shell metacharacters. Symlinks to regular files are accepted and expose the caller-supplied symlink basename; non-Unicode, control-bearing, and unsafe Unicode display names are rejected.
 - Attachments are eagerly snapshotted before stdin or IMAP work. Memory use can be several times their aggregate size, there is no fixed supported-size guarantee, and the mailbox provider may reject a large draft. Ordinary local failures abort before APPEND; do not promise recovery from process-level out-of-memory termination.
 - A reply attaches only the explicitly supplied local files; it never copies attachments from the source message. Successful creation still performs exactly one APPEND. Receipts retain the existing Account, Folder, UID, To, Cc, Bcc, and Subject fields and do not list attachments.
@@ -120,6 +124,11 @@ printf '%s\n' 'Thanks, this looks good.' |
 printf '%s\n' 'Following up with one correction.' |
   slashmail reply --plain --account work --folder Archive --no-quote 1842
 
+# Reply only to the sender, adding explicit CC and self-BCC
+printf '%s\n' 'Sharing this directly with you.' |
+  slashmail reply --plain --account work --sender-only \
+    --cc boss@example.com --bcc me@example.com 1842
+
 # HTML reply to an explicit Drafts destination
 printf '%s\n' '<p>Thanks, this looks good.</p>' |
   slashmail reply --account work --html \
@@ -134,13 +143,18 @@ Draft saved: Account=work | Folder=Drafts | UID=1843 | To=alice@example.com | Cc
 
 With `--json`, `draft` and `reply` print one object with `account` (the account name, or username for direct/legacy), `folder`, `uid`, `message_id`, `to`, `cc`, `bcc`, and `subject`. Prefer it when recording the draft UID.
 
-## Reading by UID and JSON Schemas
+## Targeting by UID and JSON Schemas
 
-- Once `search` has identified a message, use `read --folder FOLDER --uid UID` rather than re-filtering by sender, subject, or date. It fails if the UID no longer exists in that folder, and it rejects `--all-folders`, `--limit`, and `--all-accounts`.
+- Once `search --json` has identified messages, use repeatable `--uid UID` with explicit `--folder FOLDER` on `read`, `delete`, `move`, `mark`, or `export` to inspect or act on exact messages rather than re-filtering by sender, subject, or date. On all five commands, duplicate `--uid` values are deduplicated, `--uid` conflicts at parse time (exit `2`) with `--all-folders`, `--limit`, and all search filter flags, `--all-accounts` is rejected (exit `2`), and any missing UID in the selected folder aborts (exit `1`) before fetching bodies, prompting, mutating, or writing files (including under `--dry-run`). `read --uid` fetches all requested messages in one IMAP session and preserves first-seen caller `--uid` order in both text and `--json` output.
 - `read --json` returns an array of objects with optional `account` (present when a named account is used), non-null `folder`, `uid`, `message_id` (or `null`), `in_reply_to`, `references`, full `from`/`to`/`cc`/`date`/`subject`, `timestamp`, `seen`/`answered`/`flagged`, decoded `body`, and `attachments` (`part`, `filename`, `content_type`, `size` in bytes or `null`). Pass a `part` to `attachments --save --part`.
-- `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups by `message_id`, `in_reply_to`, and `references` (angle-bracketed IDs), and use `answered` to skip mail already replied to.
+- `search --json` returns an array of objects with optional `account` (present when a named account is used), `uid`, non-null `folder`, full `from`/`subject`/`date`, `timestamp`, `size`, `message_id` (or `null`), `in_reply_to`, `references`, and `seen`/`answered`/`flagged`. Match duplicates and follow-ups with `--message-id ID`, `--all-folders --thread ROOT_ID` (passing `references[0]` or the first message's `message_id`), and `--unanswered` server-side rather than filtering JSON client-side.
 - `count --json` returns `{"folder": "...", "count": N}` (direct/legacy single-folder), `{"folders": [{"folder": "...", "count": N}, ...], "total": N}` (direct/legacy `--all-folders`), `{"accounts": [{"account": "...", "folder": "...", "count": N}], "total": N}` (named account single-folder), or `{"accounts": [{"account": "...", "folders": [...], "total": N}], "total": N}` (named account `--all-folders`).
-- `attachments --json` returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
+- `attachments --json` (without `--save`) returns an array of objects with `part`, `filename`, `content_type`, and `size` (bytes).
+- Action receipts (`--json` on `delete`, `move`, `mark`, `export`, and `attachments --save`) print one compact JSON object to stdout, omit `account` for direct/legacy connections, keep raw server folder names (including modified UTF-7), filenames, and paths unsanitized, emit valid `0`-count receipts on zero matches, and suppress stdout tables/prose/`report_vanished` (runtime errors print sanitized stderr and exit `1` with empty stdout). On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run` (exit `2` before config or network I/O otherwise):
+  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `mark`: `{"action":"mark","account"?:string,"dry_run":bool,"flags":["read"|"unread"|"flagged"|"unflagged"],"matched":N,"updated":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `export`: `{"action":"export","account"?:string,"dry_run":bool,"output_dir":string,"force":bool,"matched":N,"exported":N,"skipped":N,"vanished":N,"files":[{"folder":string,"uid":N,"path":string,"status":"planned"|"exported"|"skipped"}]}`
+  - `attachments --save`: `{"action":"save_attachments","account"?:string,"folder":string,"uid":N,"dry_run":bool,"output_dir":string,"force":bool,"saved":N,"files":[{"part":string,"filename":string,"path":string,"size":N}]}`
 - `status --json` returns an array of objects with optional `account` (for named accounts), `folder`, `messages`, `unseen`, and `recent` (`u32` or `null` when unknown).
 - `quota --json` returns an array of objects with optional `account` (for named accounts), `resource`, `used`, and `limit` (`STORAGE` values are in KiB).
 - Never pass an empty text filter (for example an unset variable as `--from`); slashmail rejects it rather than matching every message.
@@ -154,8 +168,8 @@ With `--json`, `draft` and `reply` print one object with `account` (the account 
 ## Received Attachment Rules
 
 - Select one account, source `--folder` (default: the account's configured default folder), and positive source UID. The `attachments` command does not support `--all-accounts`.
-- Listing is the default and does not mark the message as seen. Add `--json` only for machine-readable metadata; it conflicts with `--save`.
-- Add `--save` to write all declared attachments, or repeat `--part PART` to save specific canonical MIME part IDs such as `2` or `2.1`. `--part`, `--output-dir`, `--force`, and `--dry-run` require `--save`. Add `--dry-run` with `--save` to preview without writing files.
+- Listing is the default and does not mark the message as seen. Add `--json` for machine-readable metadata (an array), or combine `--save --json` (and optionally `--dry-run`) for a structured save receipt object (`action: "save_attachments"`).
+- Add `--save` to write all declared attachments, or repeat `--part PART` to save specific canonical MIME part IDs such as `2` or `2.1`. `--part`, `--output-dir`, `--force`, and `--dry-run` require `--save`. Add `--dry-run` with `--save` to preview without writing files (including `--save --dry-run --json`).
 - Prefer an explicit `--output-dir`; otherwise files are written to the current directory. Slashmail creates the output directory when needed.
 - Slashmail sanitizes filenames, resolves same-message name collisions deterministically, and refuses existing destinations unless `--force` is supplied. With `--force`, it replaces regular files or symlinks but rejects other filesystem objects.
 - Only MIME parts declared as attachments are exposed. Inline/CID parts and attachments nested inside another attached message are not extracted.
@@ -176,6 +190,8 @@ slashmail attachments --account work --folder INBOX --save \
 
 **Check inbox**: `slashmail search --limit 10`
 **Unread count**: `slashmail count --unseen`
+**Unanswered messages**: `slashmail search --unanswered --since 7d`
+**Find a full thread**: `slashmail search --all-folders --thread '<root-message-id>' --json`
 **Find emails from someone**: `slashmail search --from "name@example.com" --limit 20`
 **Recent emails**: `slashmail search --since 1d --limit 20`
 **Mailbox overview**: `slashmail status`
@@ -187,3 +203,4 @@ slashmail attachments --account work --folder INBOX --save \
 **Draft a reply**: `printf '%s\n' 'Reply body' | slashmail reply --plain --folder INBOX 1842`
 **List received attachments**: `slashmail attachments --folder INBOX 1842`
 **Clean up old newsletters**: `slashmail delete --from "newsletter@" --before 3m --dry-run` then confirm with user before running without `--dry-run`
+**Act on exact UIDs**: `slashmail move --folder INBOX --uid 101 --uid 102 --dest Archive --dry-run` then confirm with user before running without `--dry-run`

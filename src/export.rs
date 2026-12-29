@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU32;
@@ -9,6 +10,37 @@ use crate::display::{report_vanished, sanitize_folder_name, sanitize_terminal_fi
 use crate::fs::{create_output_file, write_created_file};
 use crate::model::ListedMailbox;
 use crate::search;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFileStatus {
+    Planned,
+    Exported,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ExportFileReceipt {
+    pub folder: String,
+    pub uid: u32,
+    pub path: String,
+    pub status: ExportFileStatus,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ExportReceipt {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub dry_run: bool,
+    pub output_dir: String,
+    pub force: bool,
+    pub matched: usize,
+    pub exported: usize,
+    pub skipped: usize,
+    pub vanished: usize,
+    pub files: Vec<ExportFileReceipt>,
+}
 
 /// Longest file name component accepted by common filesystems.
 const MAX_FILENAME_BYTES: usize = 255;
@@ -273,18 +305,19 @@ fn plan_paths<'a>(
     Ok(planned)
 }
 
-/// Plan export destination paths in message order without touching the server
-/// or filesystem. Validates UIDVALIDITY metadata, filename length, and
-/// platform case-folding collisions identically to [`export_messages`].
-pub fn plan_export_paths(
+/// Plan export entries `(raw_folder, uid, path)` in message order without
+/// touching the server or filesystem. Validates UIDVALIDITY metadata, filename
+/// length, and platform case-folding collisions identically to
+/// [`export_messages`].
+pub fn plan_export_entries(
     messages: &[MessageRow],
     default_folder: &str,
     out_dir: &Path,
-) -> Result<Vec<PathBuf>> {
+) -> Result<Vec<(String, u32, PathBuf)>> {
     let groups = search::group_message_uids(messages, None)?;
     let planned = plan_paths(&groups, out_dir)?;
-    let mut seen = std::collections::HashSet::with_capacity(planned.len());
-    let mut paths = Vec::with_capacity(planned.len());
+    let mut seen = HashSet::with_capacity(planned.len());
+    let mut entries = Vec::with_capacity(planned.len());
     for msg in messages {
         let folder = msg
             .listed_folder
@@ -294,11 +327,25 @@ pub fn plan_export_paths(
             .unwrap_or(default_folder);
         if seen.insert((folder, msg.uid)) {
             if let Some(path) = planned.get(&(folder, msg.uid)) {
-                paths.push(path.clone());
+                entries.push((folder.to_string(), msg.uid, path.clone()));
             }
         }
     }
-    Ok(paths)
+    Ok(entries)
+}
+
+/// Plan export destination paths in message order without touching the server
+/// or filesystem. Validates UIDVALIDITY metadata, filename length, and
+/// platform case-folding collisions identically to [`export_messages`].
+pub fn plan_export_paths(
+    messages: &[MessageRow],
+    default_folder: &str,
+    out_dir: &Path,
+) -> Result<Vec<PathBuf>> {
+    Ok(plan_export_entries(messages, default_folder, out_dir)?
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .collect())
 }
 
 /// Export messages to .eml files. Returns (exported, skipped) counts, where
@@ -308,17 +355,61 @@ pub fn plan_export_paths(
 pub fn export_messages(
     session: &mut ImapSession,
     messages: &[MessageRow],
-    _default_folder: &str,
+    default_folder: &str,
     out_dir: &Path,
     force: bool,
 ) -> Result<(usize, usize)> {
+    let receipt = export_messages_with_receipt(
+        session,
+        messages,
+        default_folder,
+        out_dir,
+        force,
+        false,
+        None,
+    )?;
+    Ok((receipt.exported, receipt.skipped))
+}
+
+fn json_path_string(path: &Path) -> Result<String> {
+    path.to_str().map(str::to_string).ok_or_else(|| {
+        anyhow::anyhow!("Output path is not valid UTF-8 and cannot be represented in JSON")
+    })
+}
+
+/// Export messages to `.eml` files and return a structured [`ExportReceipt`].
+/// When `json` is true, stdout warnings such as vanished-message notices are
+/// suppressed so callers can emit pure JSON.
+#[allow(clippy::too_many_arguments)]
+pub fn export_messages_with_receipt(
+    session: &mut ImapSession,
+    messages: &[MessageRow],
+    default_folder: &str,
+    out_dir: &Path,
+    force: bool,
+    json: bool,
+    account_name: Option<&str>,
+) -> Result<ExportReceipt> {
     let groups = search::group_message_uids(messages, None)?;
     let planned = plan_paths(&groups, out_dir)?;
+    let ordered = plan_export_entries(messages, default_folder, out_dir)?;
+
+    let output_dir_str = if json {
+        let dir = json_path_string(out_dir)?;
+        for (_, _, path) in &ordered {
+            json_path_string(path)?;
+        }
+        dir
+    } else {
+        out_dir.to_string_lossy().into_owned()
+    };
 
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("Failed to create directory '{}'", safe_path(out_dir)))?;
 
     let mut writer = ExportWriter::default();
+    let mut handled: HashSet<(String, u32)> = HashSet::new();
+    let mut outcomes: HashMap<(String, u32), ExportFileStatus> = HashMap::new();
     let mut exported = 0usize;
     let mut skipped = 0usize;
     let mut conflicts = 0usize;
@@ -344,16 +435,30 @@ pub fn export_messages(
                 let Some(path) = planned.get(&(folder.as_str(), uid)) else {
                     continue;
                 };
+                let key = (folder.as_str().to_string(), uid);
+                if !handled.insert(key.clone()) {
+                    continue;
+                }
                 match writer.write(path, (folder.as_str(), uid), &body, force)? {
-                    WriteOutcome::Exported => exported += 1,
-                    WriteOutcome::Skipped => skipped += 1,
-                    WriteOutcome::Conflict => conflicts += 1,
+                    WriteOutcome::Exported => {
+                        exported += 1;
+                        outcomes.insert(key, ExportFileStatus::Exported);
+                    }
+                    WriteOutcome::Skipped => {
+                        skipped += 1;
+                        outcomes.insert(key, ExportFileStatus::Skipped);
+                    }
+                    WriteOutcome::Conflict => {
+                        conflicts += 1;
+                    }
                 }
             }
         }
     }
 
-    report_vanished(planned.len(), exported + skipped + conflicts);
+    if !json {
+        report_vanished(planned.len(), exported + skipped + conflicts);
+    }
 
     if conflicts > 0 {
         bail!(
@@ -362,7 +467,38 @@ pub fn export_messages(
              replace them or export to a new directory"
         );
     }
-    Ok((exported, skipped))
+
+    let matched = planned.len();
+    let mut files = Vec::with_capacity(outcomes.len());
+    for (folder, uid, path) in ordered {
+        let Some(status) = outcomes.get(&(folder.clone(), uid)).copied() else {
+            continue;
+        };
+        let path_str = if json {
+            json_path_string(&path)?
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        files.push(ExportFileReceipt {
+            folder,
+            uid,
+            path: path_str,
+            status,
+        });
+    }
+
+    Ok(ExportReceipt {
+        action: "export".to_string(),
+        account: account_name.map(str::to_string),
+        dry_run: false,
+        output_dir: output_dir_str,
+        force,
+        matched,
+        exported,
+        skipped,
+        vanished: matched.saturating_sub(exported + skipped),
+        files,
+    })
 }
 
 #[cfg(test)]
@@ -577,5 +713,92 @@ mod tests {
             std::fs::read(&second).unwrap(),
             std::fs::read(&first).unwrap()
         );
+    }
+
+    #[test]
+    fn plan_export_entries_and_receipt_json_preserve_order_and_raw_fields() {
+        let row = |folder: &str, uid: u32| MessageRow {
+            account: None,
+            folder: Some(folder.to_string()),
+            listed_folder: Some(ListedMailbox::from_listed(folder.to_string()).unwrap()),
+            uid,
+            uid_validity: Some(1),
+            subject: "s".to_string(),
+            from: "a@b".to_string(),
+            date: String::new(),
+            timestamp: 0,
+            arrival: None,
+            size: 10,
+            message_id: None,
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            seen: false,
+            flagged: false,
+            answered: false,
+            gmail_msgid: None,
+        };
+        let messages = vec![row("Caf&AOk-", 7), row("INBOX", 2), row("Caf&AOk-", 7)];
+        let out_dir = Path::new("exports");
+        let entries = plan_export_entries(&messages, "INBOX", out_dir).unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "Caf&AOk-".to_string(),
+                    7,
+                    out_dir.join(export_filename("Caf&AOk-", 7).unwrap())
+                ),
+                (
+                    "INBOX".to_string(),
+                    2,
+                    out_dir.join(export_filename("INBOX", 2).unwrap())
+                ),
+            ]
+        );
+
+        let receipt = ExportReceipt {
+            action: "export".to_string(),
+            account: None,
+            dry_run: true,
+            output_dir: "exports".to_string(),
+            force: false,
+            matched: 1,
+            exported: 0,
+            skipped: 0,
+            vanished: 0,
+            files: vec![ExportFileReceipt {
+                folder: "Caf&AOk-".to_string(),
+                uid: 7,
+                path: "exports/Caf%26AOk-_7.eml".to_string(),
+                status: ExportFileStatus::Planned,
+            }],
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&receipt).unwrap()).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("account"));
+        assert_eq!(value["action"], "export");
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["output_dir"], "exports");
+        assert_eq!(value["force"], false);
+        assert_eq!(value["matched"], 1);
+        assert_eq!(value["exported"], 0);
+        assert_eq!(value["skipped"], 0);
+        assert_eq!(value["vanished"], 0);
+        assert_eq!(value["files"][0]["status"], "planned");
+        assert_eq!(value["files"][0]["folder"], "Caf&AOk-");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn json_path_string_rejects_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let ok = PathBuf::from("exports/INBOX_1.eml");
+        assert_eq!(json_path_string(&ok).unwrap(), "exports/INBOX_1.eml");
+
+        let bad = PathBuf::from(OsString::from_vec(vec![b'o', b'u', b't', 0xff]));
+        let err = json_path_string(&bad).unwrap_err().to_string();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 }

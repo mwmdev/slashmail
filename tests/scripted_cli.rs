@@ -4977,3 +4977,672 @@ fn timeout_flag_and_config_abort_stalled_imap_server_promptly() {
         assert_eq!(output.status.code(), Some(2), "--timeout {bad}");
     }
 }
+
+fn run_named_account_in(
+    state: State,
+    dir: &Path,
+    account_name: &str,
+    args: &[&str],
+) -> (Output, State) {
+    let server = Server::start(state);
+    let config = dir.join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[accounts]]\nname = \"{account_name}\"\nhost = \"127.0.0.1\"\nport = {}\ntls = false\nuser = \"user@example.com\"\npass_env = \"SCRIPTED_PASS\"\n",
+            server.port
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir)
+        .arg("--config")
+        .arg(&config)
+        .args(args)
+        .env("SCRIPTED_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .env_remove("SLASHMAIL_PASS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (output, server.finish())
+}
+
+#[test]
+fn action_json_rejects_missing_confirmation_before_io() {
+    for args in [
+        vec!["--no-config", "delete", "--json"],
+        vec!["--no-config", "move", "--dest", "Archive", "--json"],
+        vec!["--no-config", "mark", "--read", "--json"],
+        vec!["--no-config", "export", "--json"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "expected empty stdout for {args:?}: {}",
+            stdout(&output)
+        );
+        assert!(
+            stderr(&output).contains("--json requires --yes or --dry-run"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn delete_move_and_mark_json_receipts_cover_dry_run_apply_vanished_utf7_and_errors() {
+    let base_state = || {
+        State::new("IMAP4rev1 MOVE")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[
+                    message(1, "First"),
+                    message(2, "Second"),
+                    message(3, "Third"),
+                ],
+            )
+            .mailbox("Caf&AOk-", &[Some(20)], &[message(5, "In cafe")])
+            .special("Trash", "\\Trash")
+    };
+
+    // delete --dry-run --json (unnamed account omits "account", raw UTF-7 folder).
+    let (output, state) = run(
+        base_state(),
+        &["delete", "-f", "Caf&AOk-", "--dry-run", "--json"],
+    );
+    assert_success(&output);
+    assert!(mutations(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("account"));
+    assert_eq!(json["action"], "delete");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["destination"], "Trash");
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["moved"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(
+        json["messages"],
+        serde_json::json!([{"folder": "Caf&AOk-", "uid": 5}])
+    );
+
+    // delete --yes --json with vanished UID and named account.
+    let dir = tempfile::tempdir().unwrap();
+    let mut vanished = base_state();
+    vanished.mailboxes[0].vanish.push((2, 2));
+    let (output, state) = run_named_account_in(
+        vanished,
+        dir.path(),
+        "work",
+        &["delete", "--subject", "First", "--yes", "--json"],
+    );
+    assert_success(&output);
+    assert_eq!(mutations(&state.commands), [r#"UID MOVE 1 "Trash""#]);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "delete");
+    assert_eq!(json["account"], "work");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["destination"], "Trash");
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["moved"], 1);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(
+        json["messages"],
+        serde_json::json!([{"folder": "INBOX", "uid": 1}])
+    );
+
+    let mut vanished_multi = base_state();
+    vanished_multi.mailboxes[0].vanish.push((2, 2));
+    let (output, _) = run(vanished_multi, &["delete", "--yes", "--json"]);
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["matched"], 3);
+    assert_eq!(json["moved"], 2);
+    assert_eq!(json["vanished"], 1);
+    assert_eq!(
+        json["messages"],
+        serde_json::json!([
+            {"folder": "INBOX", "uid": 3},
+            {"folder": "INBOX", "uid": 1}
+        ])
+    );
+
+    // delete zero matches emits valid 0-count receipt.
+    let (output, _) = run(
+        base_state(),
+        &["delete", "--subject", "nomatch", "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "delete");
+    assert_eq!(json["destination"], "Trash");
+    assert_eq!(json["matched"], 0);
+    assert_eq!(json["moved"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["messages"], serde_json::json!([]));
+
+    // delete missing --uid exits 1 with empty stdout and sanitized stderr.
+    let (output, _) = run(base_state(), &["delete", "--uid", "99", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(stderr(&output).contains("99"), "{}", stderr(&output));
+
+    // move --dry-run --json and --yes --json preserve raw UTF-7 destination.
+    let (output, state) = run(
+        base_state(),
+        &["move", "--dest", "Caf&AOk-", "--dry-run", "--json"],
+    );
+    assert_success(&output);
+    assert!(mutations(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "move");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["destination"], "Caf&AOk-");
+    assert_eq!(json["matched"], 3);
+    assert_eq!(json["moved"], 0);
+    assert_eq!(json["vanished"], 0);
+
+    let mut vanished_move = base_state();
+    vanished_move.mailboxes[0].vanish.push((2, 3));
+    let (output, _) = run(
+        vanished_move,
+        &["move", "--dest", "Caf&AOk-", "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "move");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["destination"], "Caf&AOk-");
+    assert_eq!(json["matched"], 3);
+    assert_eq!(json["moved"], 2);
+    assert_eq!(json["vanished"], 1);
+    assert_eq!(
+        json["messages"],
+        serde_json::json!([
+            {"folder": "INBOX", "uid": 2},
+            {"folder": "INBOX", "uid": 1}
+        ])
+    );
+
+    // mark --dry-run --json emits canonical flags and performs no STORE.
+    let (output, state) = run(
+        base_state(),
+        &["mark", "--read", "--set-flagged", "--dry-run", "--json"],
+    );
+    assert_success(&output);
+    assert!(mutations(&state.commands).is_empty());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("account"));
+    assert_eq!(json["action"], "mark");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["flags"], serde_json::json!(["read", "flagged"]));
+    assert_eq!(json["matched"], 3);
+    assert_eq!(json["updated"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["messages"].as_array().unwrap().len(), 3);
+
+    // mark --yes --json with vanished UID and named account.
+    let mut vanished_mark = base_state();
+    vanished_mark.mailboxes[0].vanish.push((2, 1));
+    let (output, _) = run_named_account_in(
+        vanished_mark,
+        dir.path(),
+        "work",
+        &["mark", "--unread", "--clear-flagged", "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "mark");
+    assert_eq!(json["account"], "work");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["flags"], serde_json::json!(["unread", "unflagged"]));
+    assert_eq!(json["matched"], 3);
+    assert_eq!(json["updated"], 2);
+    assert_eq!(json["vanished"], 1);
+    assert_eq!(
+        json["messages"],
+        serde_json::json!([
+            {"folder": "INBOX", "uid": 3},
+            {"folder": "INBOX", "uid": 2}
+        ])
+    );
+
+    // mark zero matches emits valid 0-count receipt.
+    let (output, _) = run(
+        base_state(),
+        &["mark", "--read", "--subject", "nomatch", "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "mark");
+    assert_eq!(json["flags"], serde_json::json!(["read"]));
+    assert_eq!(json["matched"], 0);
+    assert_eq!(json["updated"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["messages"], serde_json::json!([]));
+}
+
+#[test]
+fn export_json_receipts_cover_planned_exported_skipped_conflict_force_vanished_and_zero() {
+    let base_state = || {
+        State::new("IMAP4rev1")
+            .mailbox(
+                "INBOX",
+                &[Some(10)],
+                &[message(1, "First"), message(2, "Second")],
+            )
+            .mailbox("Caf&AOk-", &[Some(20)], &[message(5, "In cafe")])
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("out");
+    let out_str = out_dir.to_str().unwrap();
+
+    // --dry-run --json creates nothing and emits status: "planned".
+    let (output, _) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export",
+            "-f",
+            "Caf&AOk-",
+            "-o",
+            out_str,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    assert!(!out_dir.exists());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("account"));
+    assert_eq!(json["action"], "export");
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["output_dir"], out_str);
+    assert_eq!(json["force"], false);
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["exported"], 0);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["files"][0]["folder"], "Caf&AOk-");
+    assert_eq!(json["files"][0]["uid"], 5);
+    assert_eq!(json["files"][0]["status"], "planned");
+    let planned_path = json["files"][0]["path"].as_str().unwrap().to_string();
+    let expected_file = format!(
+        "{}_5.eml",
+        slashmail::export::encode_folder_name("Caf&AOk-")
+    );
+    assert!(planned_path.ends_with(&expected_file), "{planned_path}");
+
+    // --yes --json exports and emits status: "exported".
+    let (output, _) = run_named_account_in(
+        base_state(),
+        dir.path(),
+        "personal",
+        &["export", "-f", "Caf&AOk-", "-o", out_str, "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["account"], "personal");
+    assert_eq!(json["action"], "export");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["force"], false);
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["exported"], 1);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["files"][0]["status"], "exported");
+    assert_eq!(json["files"][0]["path"], planned_path);
+
+    // Re-running emits status: "skipped".
+    let (output, _) = run_in(
+        base_state(),
+        dir.path(),
+        &["export", "-f", "Caf&AOk-", "-o", out_str, "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["matched"], 1);
+    assert_eq!(json["exported"], 0);
+    assert_eq!(json["skipped"], 1);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["files"][0]["status"], "skipped");
+
+    // Conflicting existing file without --force exits 1 with empty stdout.
+    std::fs::write(
+        &planned_path,
+        b"Message-ID: <other@example.com>\r\n\r\nother",
+    )
+    .unwrap();
+    let (output, _) = run_in(
+        base_state(),
+        dir.path(),
+        &["export", "-f", "Caf&AOk-", "-o", out_str, "--yes", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("different message"),
+        "{}",
+        stderr(&output)
+    );
+
+    // --force overwrites and emits status: "exported".
+    let (output, _) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export", "-f", "Caf&AOk-", "-o", out_str, "--force", "--yes", "--json",
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["force"], true);
+    assert_eq!(json["exported"], 1);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["files"][0]["status"], "exported");
+
+    // Vanished message during export reports vanished count and omits it from files.
+    let mut vanished = base_state();
+    vanished.mailboxes[0].vanish.push((2, 2));
+    let (output, _) = run_in(
+        vanished,
+        dir.path(),
+        &["export", "-o", out_str, "--yes", "--json"],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["matched"], 2);
+    assert_eq!(json["exported"], 1);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["vanished"], 1);
+    assert_eq!(json["files"].as_array().unwrap().len(), 1);
+    assert_eq!(json["files"][0]["uid"], 1);
+    assert_eq!(json["files"][0]["status"], "exported");
+
+    // Zero matches emits valid 0-count receipt.
+    let (output, _) = run_in(
+        base_state(),
+        dir.path(),
+        &[
+            "export",
+            "--subject",
+            "nomatch",
+            "-o",
+            out_str,
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "export");
+    assert_eq!(json["matched"], 0);
+    assert_eq!(json["exported"], 0);
+    assert_eq!(json["skipped"], 0);
+    assert_eq!(json["vanished"], 0);
+    assert_eq!(json["files"], serde_json::json!([]));
+}
+
+#[test]
+fn attachments_save_json_receipts_cover_dry_run_save_zero_collision_and_listing() {
+    let raw_with_attachments = b"From: sender@example.com\r\n\
+                To: user@example.com\r\n\
+                Subject: Two attachments\r\n\
+                Date: Mon, 1 Apr 2026 10:00:00 +0000\r\n\
+                Message-ID: <att-json@example.com>\r\n\
+                MIME-Version: 1.0\r\n\
+                Content-Type: multipart/mixed; boundary=b1\r\n\r\n\
+                --b1\r\n\
+                Content-Type: text/plain\r\n\r\n\
+                Hello\r\n\
+                --b1\r\n\
+                Content-Type: text/plain\r\n\
+                Content-Disposition: attachment; filename=\"dup.txt\"\r\n\r\n\
+                first\r\n\
+                --b1\r\n\
+                Content-Type: text/plain\r\n\
+                Content-Disposition: attachment; filename=\"dup.txt\"\r\n\r\n\
+                second!!\r\n\
+                --b1--\r\n";
+    let raw_plain = b"From: sender@example.com\r\n\
+                To: user@example.com\r\n\
+                Subject: No attachments\r\n\
+                Date: Mon, 1 Apr 2026 10:00:00 +0000\r\n\
+                Message-ID: <no-att@example.com>\r\n\
+                MIME-Version: 1.0\r\n\
+                Content-Type: text/plain\r\n\r\n\
+                Just text\r\n";
+    let state = || {
+        State::new("IMAP4rev1").mailbox(
+            "Caf&AOk-",
+            &[Some(1)],
+            &[
+                raw_message(4, raw_with_attachments),
+                raw_message(5, raw_plain),
+            ],
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("atts");
+    let out_str = out_dir.to_str().unwrap();
+
+    // --save --dry-run --json creates nothing and emits planned files.
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &[
+            "attachments",
+            "-f",
+            "Caf&AOk-",
+            "4",
+            "--save",
+            "--dry-run",
+            "--json",
+            "-o",
+            out_str,
+        ],
+    );
+    assert_success(&output);
+    assert!(!out_dir.exists());
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert!(!json.as_object().unwrap().contains_key("account"));
+    assert_eq!(json["action"], "save_attachments");
+    assert_eq!(json["folder"], "Caf&AOk-");
+    assert_eq!(json["uid"], 4);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["output_dir"], out_str);
+    assert_eq!(json["force"], false);
+    assert_eq!(json["saved"], 0);
+    assert_eq!(json["files"].as_array().unwrap().len(), 2);
+    assert_eq!(json["files"][0]["part"], "2");
+    assert_eq!(json["files"][0]["filename"], "dup.txt");
+    assert_eq!(json["files"][0]["size"], 5);
+    assert_eq!(json["files"][1]["part"], "3");
+    assert_eq!(json["files"][1]["filename"], "dup.txt");
+    assert_eq!(json["files"][1]["size"], 8);
+    assert_ne!(json["files"][0]["path"], json["files"][1]["path"]);
+
+    // --save --json with named account saves files and emits receipt.
+    let (output, _) = run_named_account_in(
+        state(),
+        dir.path(),
+        "work",
+        &[
+            "attachments",
+            "-f",
+            "Caf&AOk-",
+            "4",
+            "--save",
+            "--json",
+            "--part",
+            "3",
+            "--part",
+            "2",
+            "-o",
+            out_str,
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["account"], "work");
+    assert_eq!(json["action"], "save_attachments");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["force"], false);
+    assert_eq!(json["saved"], 2);
+    assert_eq!(json["files"][0]["part"], "3");
+    assert_eq!(json["files"][0]["size"], 8);
+    assert_eq!(json["files"][1]["part"], "2");
+    assert_eq!(json["files"][1]["size"], 5);
+
+    // Collision without --force exits 1 with empty stdout.
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &[
+            "attachments",
+            "-f",
+            "Caf&AOk-",
+            "4",
+            "--save",
+            "--json",
+            "-o",
+            out_str,
+        ],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output)
+    );
+
+    // --force replaces and reports force: true.
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &[
+            "attachments",
+            "-f",
+            "Caf&AOk-",
+            "4",
+            "--save",
+            "--force",
+            "--json",
+            "-o",
+            out_str,
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["force"], true);
+    assert_eq!(json["saved"], 2);
+
+    // Zero attachments on --save --json emits valid empty receipt.
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &[
+            "attachments",
+            "-f",
+            "Caf&AOk-",
+            "5",
+            "--save",
+            "--json",
+            "-o",
+            out_str,
+        ],
+    );
+    assert_success(&output);
+    let json: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    assert_eq!(json["action"], "save_attachments");
+    assert_eq!(json["folder"], "Caf&AOk-");
+    assert_eq!(json["uid"], 5);
+    assert_eq!(json["saved"], 0);
+    assert_eq!(json["files"], serde_json::json!([]));
+
+    // Listing --json without --save still returns a JSON array unchanged.
+    let (output, _) = run_in(
+        state(),
+        dir.path(),
+        &["attachments", "-f", "Caf&AOk-", "4", "--json"],
+    );
+    assert_success(&output);
+    let listing: serde_json::Value = serde_json::from_str(stdout(&output).trim()).unwrap();
+    let rows = listing.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["part"], "2");
+    assert_eq!(rows[0]["filename"], "dup.txt");
+    assert_eq!(rows[0]["content_type"], "text/plain");
+    assert_eq!(rows[0]["size"], 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn action_json_rejects_non_utf8_output_dir_before_io() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bad_dir = dir
+        .path()
+        .join(OsString::from_vec(vec![b'o', b'u', b't', 0xff]));
+    let bad_os = bad_dir.as_os_str();
+
+    let cases: [Vec<OsString>; 4] = [
+        vec!["--no-config", "export", "--yes", "--json", "-o"]
+            .into_iter()
+            .map(OsString::from)
+            .chain(std::iter::once(bad_os.to_os_string()))
+            .collect(),
+        vec!["--no-config", "export", "--dry-run", "--json", "-o"]
+            .into_iter()
+            .map(OsString::from)
+            .chain(std::iter::once(bad_os.to_os_string()))
+            .collect(),
+        vec!["--no-config", "attachments", "1", "--save", "--json", "-o"]
+            .into_iter()
+            .map(OsString::from)
+            .chain(std::iter::once(bad_os.to_os_string()))
+            .collect(),
+        vec![
+            "--no-config",
+            "attachments",
+            "1",
+            "--save",
+            "--dry-run",
+            "--json",
+            "-o",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .chain(std::iter::once(bad_os.to_os_string()))
+        .collect(),
+    ];
+
+    for args in &cases {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "expected empty stdout for {args:?}: {}",
+            stdout(&output)
+        );
+        assert!(
+            stderr(&output).contains("UTF-8"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(!bad_dir.exists(), "must not create {bad_dir:?}");
+    }
+}

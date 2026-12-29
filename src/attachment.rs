@@ -77,8 +77,72 @@ impl ReceivedAttachment {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SavedAttachment {
     pub part: PartId,
+    pub filename: String,
     pub path: PathBuf,
     pub size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SavedAttachmentFileReceipt {
+    pub part: String,
+    pub filename: String,
+    pub path: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SaveAttachmentsReceipt {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    pub folder: String,
+    pub uid: u32,
+    pub dry_run: bool,
+    pub output_dir: String,
+    pub force: bool,
+    pub saved: usize,
+    pub files: Vec<SavedAttachmentFileReceipt>,
+}
+
+fn json_path_string(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("Output path is not valid UTF-8 and cannot be represented in JSON"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_save_attachments_json(
+    account: Option<&str>,
+    folder: &str,
+    uid: u32,
+    dry_run: bool,
+    output_dir: &Path,
+    force: bool,
+    saved_count: usize,
+    files: &[SavedAttachment],
+) -> Result<String> {
+    let output_dir_str = json_path_string(output_dir)?;
+    let mut receipt_files = Vec::with_capacity(files.len());
+    for f in files {
+        receipt_files.push(SavedAttachmentFileReceipt {
+            part: f.part.to_string(),
+            filename: f.filename.clone(),
+            path: json_path_string(&f.path)?,
+            size: f.size,
+        });
+    }
+    let receipt = SaveAttachmentsReceipt {
+        action: "save_attachments".to_string(),
+        account: account.map(str::to_string),
+        folder: folder.to_string(),
+        uid,
+        dry_run,
+        output_dir: output_dir_str,
+        force,
+        saved: saved_count,
+        files: receipt_files,
+    };
+    serde_json::to_string(&receipt).context("Failed to serialize attachment save receipt as JSON")
 }
 
 pub(crate) fn is_attachment(part: &mailparse::ParsedMail<'_>) -> bool {
@@ -437,6 +501,24 @@ fn plan_destinations<'a>(
     Ok(planned)
 }
 
+/// Plan attachment destinations without creating directories or files.
+pub fn plan_attachments(
+    attachments: &[ReceivedAttachment],
+    selected: &[PartId],
+    output_dir: &Path,
+) -> Result<Vec<SavedAttachment>> {
+    let planned = plan_destinations(attachments, selected, output_dir)?;
+    Ok(planned
+        .into_iter()
+        .map(|(attachment, path)| SavedAttachment {
+            part: attachment.part.clone(),
+            filename: attachment.filename.clone(),
+            path,
+            size: attachment.size(),
+        })
+        .collect())
+}
+
 pub fn save_attachments(
     attachments: &[ReceivedAttachment],
     selected: &[PartId],
@@ -510,6 +592,7 @@ pub fn save_attachments(
             .with_context(|| format!("Failed to write attachment {}", safe_path(&path)))?;
         saved.push(SavedAttachment {
             part: attachment.part.clone(),
+            filename: attachment.filename.clone(),
             path,
             size: attachment.size(),
         });
@@ -973,5 +1056,84 @@ Content-Transfer-Encoding: base64\r\n\
                 ("4".to_string(), "doc.pdf")
             ]
         );
+    }
+
+    #[test]
+    fn plan_attachments_and_save_receipt_json_preserve_order_raw_fields_and_optional_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("does-not-exist");
+        let attachments = vec![
+            received("1", "dup\u{1b}.bin", b"one"),
+            received("2", "dup\u{1b}.bin", b"twotwo"),
+        ];
+        let planned = plan_attachments(&attachments, &[part("2"), part("1")], &out_dir).unwrap();
+        assert!(!out_dir.exists());
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].part, part("2"));
+        assert_eq!(planned[0].filename, "dup\u{1b}.bin");
+        assert_eq!(planned[0].size, 6);
+        assert_eq!(planned[1].part, part("1"));
+        assert_eq!(planned[1].size, 3);
+        assert_ne!(planned[0].path, planned[1].path);
+
+        let unnamed_json =
+            render_save_attachments_json(None, "Caf&AOk-", 42, true, &out_dir, false, 0, &planned)
+                .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&unnamed_json).unwrap();
+        assert!(!value.as_object().unwrap().contains_key("account"));
+        assert_eq!(value["action"], "save_attachments");
+        assert_eq!(value["folder"], "Caf&AOk-");
+        assert_eq!(value["uid"], 42);
+        assert_eq!(value["dry_run"], true);
+        assert_eq!(value["output_dir"], out_dir.to_string_lossy().as_ref());
+        assert_eq!(value["force"], false);
+        assert_eq!(value["saved"], 0);
+        assert_eq!(value["files"][0]["part"], "2");
+        assert_eq!(value["files"][0]["filename"], "dup\u{1b}.bin");
+        assert_eq!(value["files"][0]["size"], 6);
+        assert_eq!(value["files"][1]["part"], "1");
+
+        let named_json = render_save_attachments_json(
+            Some("work"),
+            "INBOX",
+            7,
+            false,
+            &out_dir,
+            true,
+            2,
+            &planned,
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&named_json).unwrap();
+        assert_eq!(value["account"], "work");
+        assert_eq!(value["dry_run"], false);
+        assert_eq!(value["force"], true);
+        assert_eq!(value["saved"], 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_save_attachments_json_rejects_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_dir = PathBuf::from(OsString::from_vec(vec![b'o', b'u', b't', 0xff]));
+        let err = render_save_attachments_json(None, "INBOX", 1, true, &bad_dir, false, 0, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let ok_dir = PathBuf::from("out");
+        let bad_file = SavedAttachment {
+            part: part("1"),
+            filename: "a.bin".to_string(),
+            path: bad_dir.join("a.bin"),
+            size: 1,
+        };
+        let err =
+            render_save_attachments_json(None, "INBOX", 1, false, &ok_dir, false, 1, &[bad_file])
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 }

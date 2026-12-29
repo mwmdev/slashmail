@@ -249,7 +249,9 @@ Saving aborts before writing anything if a destination already exists, and
 stops rather than overwrite an earlier part when two names resolve to the same
 file (case- or accent-insensitive filesystems). Add `--dry-run` (with `--save`)
 to preview the selected attachments and destination directory without writing
-files, or `--force` to replace existing files. Filenames are sanitized and kept
+files, `--force` to replace existing files, or `--json` (with `--save`, and
+optionally `--dry-run`) to emit a structured receipt object (see
+[JSON output schemas](#json-output-schemas)). Filenames are sanitized and kept
 inside the output directory. Only parts declared as attachments are exposed;
 inline/CID parts and attachments nested inside another attached message are
 not extracted.
@@ -318,6 +320,11 @@ slashmail search --all-folders --thread '<root@example.com>' --json
   - Named account(s) `--all-folders`: `{"accounts": [{"account": "...", "folders": [{"folder": "...", "count": N}, ...], "total": N}], "total": N}`
 - `status --json` returns an array of objects with optional `account` (included for named accounts), `folder` (server-listed folder name), `messages`, `unseen`, and `recent` (each `u32` or `null` when unknown).
 - `quota --json` returns an array of objects with optional `account` (included for named accounts), `resource` (for example `"STORAGE"` or `"MESSAGE"`), `used`, and `limit` (`STORAGE` values are in KiB per RFC 2087).
+- Action receipts (`--json` on `delete`, `move`, `mark`, `export`, and `attachments --save`) print one compact JSON object to stdout, omit `account` for direct/legacy connections, keep raw server folder names (including modified UTF-7), filenames, and filesystem paths unsanitized, emit a valid `0`-count receipt on zero matches (exit `0`), and suppress all tables, prose, and vanished-message lines from stdout (runtime errors print sanitized stderr and exit `1` with empty stdout). On `delete`, `move`, `mark`, and `export`, `--json` requires `--yes` or `--dry-run` (exit `2` before config or network I/O otherwise):
+  - `delete` / `move`: `{"action":"delete"|"move","account"?:string,"dry_run":bool,"destination":string,"matched":N,"moved":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `mark`: `{"action":"mark","account"?:string,"dry_run":bool,"flags":["read"|"unread"|"flagged"|"unflagged"],"matched":N,"updated":N,"vanished":N,"messages":[{"folder":string,"uid":N}]}`
+  - `export`: `{"action":"export","account"?:string,"dry_run":bool,"output_dir":string,"force":bool,"matched":N,"exported":N,"skipped":N,"vanished":N,"files":[{"folder":string,"uid":N,"path":string,"status":"planned"|"exported"|"skipped"}]}`
+  - `attachments --save`: `{"action":"save_attachments","account"?:string,"folder":string,"uid":N,"dry_run":bool,"output_dir":string,"force":bool,"saved":N,"files":[{"part":string,"filename":string,"path":string,"size":N}]}` (without `--save`, `attachments --json` continues returning the metadata array)
 
 ### Filter options
 
@@ -368,6 +375,7 @@ Commands that modify or export messages (`delete`, `move`, `mark`, `export`) sup
 ```
 --yes       Skip confirmation prompt
 --dry-run   Show what would happen without acting
+--json      Output a structured receipt object (requires --yes or --dry-run)
 ```
 
 `delete` also supports `--trash-folder <NAME>` (default: configured `trash_folder`, or `Trash`) for servers that use a different name (e.g. `Deleted Items`, `[Gmail]/Trash`).
