@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `--all-accounts` across multiple accounts (`search`, `read`, `count`, `status`, and `quota`) now continues past per-account failures instead of aborting on the first error, printing healthy accounts on stdout (preserving existing `--json` schemas and omitting failed accounts from `count --json`), writing sanitized per-account errors to stderr, and exiting `1` (with empty stdout if all accounts fail). On `quota --all-accounts`, accounts lacking RFC 2087 `QUOTA` warn on stderr and are skipped (exit `0` if at least one account supports `QUOTA` and no other account fails, or `1` with empty stdout if none do).
 - `read --uid <UID>` is now repeatable to inspect multiple exact messages in one IMAP session, preserving first-seen caller `--uid` order (deduplicated) in both text and `--json` output; it now shares full `UID_CONFLICTS` parity (conflicting at parse time with `--all-folders`, `--limit`, and all search filter flags, exit `2`) and unified missing-UID errors (`UID(s) ... not found in '<folder>'`, exit `1`) via `ensure_all_uids_present` with `delete`, `move`, `mark`, and `export`
 
 ## [0.9.0] - 2026-12-04

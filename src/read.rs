@@ -132,6 +132,55 @@ struct ReadMessageJson<'a> {
     attachments: Vec<attachment::AttachmentSummary>,
 }
 
+fn build_message_json<'a>(
+    msg: &'a MessageRow,
+    default_folders: &DefaultFolderMap,
+    bodies: &MessageBodyMap,
+) -> Result<ReadMessageJson<'a>> {
+    let key = message_key(msg, default_folders);
+    let raw = bodies
+        .get(&key)
+        .ok_or_else(|| anyhow!("Could not fetch body for UID {}", msg.uid))?;
+    let parsed = mailparse::parse_mail(raw)
+        .with_context(|| format!("Failed to parse message UID {}", msg.uid))?;
+    let header = |name: &str| parsed.headers.get_first_value(name).unwrap_or_default();
+    let join_headers = |name: &str| parsed.headers.get_all_values(name).join(", ");
+    Ok(ReadMessageJson {
+        account: msg.account.as_deref(),
+        folder: key.1,
+        uid: msg.uid,
+        message_id: msg.message_id.as_deref(),
+        in_reply_to: &msg.in_reply_to,
+        references: &msg.references,
+        from: header("From"),
+        to: join_headers("To"),
+        cc: join_headers("Cc"),
+        date: header("Date"),
+        timestamp: msg.timestamp,
+        subject: header("Subject"),
+        seen: msg.seen,
+        answered: msg.answered,
+        flagged: msg.flagged,
+        body: decoded_text_body(&parsed)
+            .with_context(|| format!("Failed to decode body of message UID {}", msg.uid))?
+            .unwrap_or_default()
+            .trim_end()
+            .to_string(),
+        attachments: attachment::attachment_summaries(&parsed),
+    })
+}
+
+/// Render one fetched message as a compact JSON object string, failing if its
+/// body is missing, unparseable, or undecodable.
+pub fn render_message_json(
+    msg: &MessageRow,
+    default_folders: &DefaultFolderMap,
+    bodies: &MessageBodyMap,
+) -> Result<String> {
+    let rendered = build_message_json(msg, default_folders, bodies)?;
+    serde_json::to_string(&rendered).context("Failed to serialize message as JSON")
+}
+
 /// Render fetched messages as a JSON array, in the order given.
 ///
 /// Unlike terminal output, a missing, unparseable, or undecodable body is an
@@ -144,37 +193,7 @@ pub fn render_messages_json(
 ) -> Result<String> {
     let mut rendered = Vec::with_capacity(messages.len());
     for msg in messages {
-        let key = message_key(msg, default_folders);
-        let raw = bodies
-            .get(&key)
-            .ok_or_else(|| anyhow!("Could not fetch body for UID {}", msg.uid))?;
-        let parsed = mailparse::parse_mail(raw)
-            .with_context(|| format!("Failed to parse message UID {}", msg.uid))?;
-        let header = |name: &str| parsed.headers.get_first_value(name).unwrap_or_default();
-        let join_headers = |name: &str| parsed.headers.get_all_values(name).join(", ");
-        rendered.push(ReadMessageJson {
-            account: msg.account.as_deref(),
-            folder: key.1,
-            uid: msg.uid,
-            message_id: msg.message_id.as_deref(),
-            in_reply_to: &msg.in_reply_to,
-            references: &msg.references,
-            from: header("From"),
-            to: join_headers("To"),
-            cc: join_headers("Cc"),
-            date: header("Date"),
-            timestamp: msg.timestamp,
-            subject: header("Subject"),
-            seen: msg.seen,
-            answered: msg.answered,
-            flagged: msg.flagged,
-            body: decoded_text_body(&parsed)
-                .with_context(|| format!("Failed to decode body of message UID {}", msg.uid))?
-                .unwrap_or_default()
-                .trim_end()
-                .to_string(),
-            attachments: attachment::attachment_summaries(&parsed),
-        });
+        rendered.push(build_message_json(msg, default_folders, bodies)?);
     }
     serde_json::to_string(&rendered).context("Failed to serialize messages as JSON")
 }

@@ -9,7 +9,7 @@ Email interaction via the `slashmail` CLI, an IMAP client.
 
 **Prerequisites**: Verify `slashmail` is installed with `command -v slashmail`. If not found, install from https://github.com/mwmdev/slashmail (Rust binary — `cargo install slashmail` or download from releases). Before drafting, run `slashmail draft --help`; before replying, run `slashmail reply --help`; before listing or saving received attachments, run `slashmail attachments --help`. If the required command or documented flag is unavailable, stop, report that the installed binary is stale, and suggest upgrading from a release or with Cargo. Do not substitute an arbitrary development build.
 
-**Configuration**: Config file location is OS-dependent (Linux: `~/.config/slashmail/config.toml`, macOS: `~/Library/Application Support/slashmail/config.toml`, Windows: `%APPDATA%\slashmail\config.toml`). Direct/legacy connections use `SLASHMAIL_PASS`. Named accounts define `pass_env` and can be selected with `--account NAME`. Only `search`, `read`, `count`, `status`, and `quota` support `--all-accounts`.
+**Configuration**: Config file location is OS-dependent (Linux: `~/.config/slashmail/config.toml`, macOS: `~/Library/Application Support/slashmail/config.toml`, Windows: `%APPDATA%\slashmail\config.toml`). Direct/legacy connections use `SLASHMAIL_PASS`. Named accounts define `pass_env` and can be selected with `--account NAME`. Only `search`, `read`, `count`, `status`, and `quota` support `--all-accounts`. Across multiple accounts, `--all-accounts` continues past per-account failures, prints healthy accounts on stdout (preserving existing `--json` schemas and omitting failed accounts from `count --json`), writes errors to stderr, and exits `1` (empty stdout if all fail); `quota --all-accounts` warns on stderr and skips accounts lacking `QUOTA` (exit `0` if at least one account supports `QUOTA` and no other account fails).
 
 **First-time setup**: If no config file exists, set slashmail up for the user:
 1. Ask for their email address and provider. Write `config.toml` with `host`, `tls = true`, and `user` (Gmail `imap.gmail.com`; Yahoo `imap.mail.yahoo.com`; iCloud `imap.mail.me.com`; Proton Bridge `host = "127.0.0.1"`, `port = 1143`, no TLS). Outlook.com and Microsoft 365 no longer accept passwords over IMAP and slashmail has no OAuth sign-in, so tell those users their account is not supported yet. Never overwrite an existing config.
@@ -68,7 +68,7 @@ Each `[[accounts]]` entry requires `name`, `host`, and `user`, and top-level `ho
 | `mark` | Set/unset flags (requires at least one flag action) | `-n/--limit`, repeatable `--uid UID`, `--read/--unread`, `--set-flagged/--clear-flagged`, `--dry-run`, `--yes` |
 | `export` | Save as `.eml` files | `-n/--limit`, repeatable `--uid UID`, `-o DIR`, `--force`, `--dry-run`, `--yes` |
 | `status` | Per-folder message stats | `--json` |
-| `quota` | Mailbox capacity usage | `--json` |
+| `quota` | Mailbox capacity usage (on `--all-accounts`, warns and skips servers lacking `QUOTA`) | `--json` |
 | `completions SHELL` | Generate shell completions | `bash`, `zsh`, `fish`, `powershell`, or `elvish` |
 
 ## Safety Rules

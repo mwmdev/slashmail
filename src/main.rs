@@ -1197,6 +1197,48 @@ fn safe_label(account: &config::ResolvedAccount) -> String {
     display::sanitize_terminal_field(account.label())
 }
 
+/// Format one per-account error as a single inert terminal line prefixed once
+/// with `Account '<label>': `.
+fn format_account_error(account: &config::ResolvedAccount, err: &anyhow::Error) -> String {
+    let prefix = format!("Account '{}': ", safe_label(account));
+    let rendered = render_error(err);
+    if rendered.starts_with(&prefix) {
+        rendered
+    } else {
+        format!("{prefix}{rendered}")
+    }
+}
+
+/// Return true when `err` came from the user explicitly aborting an interactive
+/// password prompt (Ctrl-C or Escape), which should stop a multi-account run
+/// immediately rather than continuing to subsequent accounts.
+fn is_user_abort(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<inquire::InquireError>(),
+            Some(
+                inquire::InquireError::OperationInterrupted
+                    | inquire::InquireError::OperationCanceled
+            )
+        )
+    })
+}
+
+fn flush_account_failures(failures: &[String]) {
+    for failure in failures {
+        eprintln!("Error: {failure}");
+    }
+}
+
+/// Emit each failed account's sanitized error to stderr and return a summary error.
+fn report_account_failures(failures: &[String], total_accounts: usize) -> Result<()> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    flush_account_failures(failures);
+    bail!("{} of {} accounts failed", failures.len(), total_accounts)
+}
+
 fn tag_messages(messages: &mut [display::MessageRow], account: &config::ResolvedAccount) {
     if let Some(name) = &account.name {
         for msg in messages {
@@ -1216,27 +1258,45 @@ fn search_accounts(
     accounts: &[config::ResolvedAccount],
     filter: &FilterArgs,
     limit: Option<usize>,
-) -> Result<Vec<display::MessageRow>> {
+) -> Result<(Vec<display::MessageRow>, Vec<String>)> {
     let mut all_messages = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
 
     for account in accounts {
-        let mut messages = with_account_session(account, |session| {
+        let result = with_account_session(account, |session| {
             let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
             let mut criteria = filter.to_criteria(limit, &account.default_folder);
             criteria.client_order = accounts.len() > 1;
-            let messages = search::search(session, &mut criteria)?;
+            let messages = search::search(session, &mut criteria);
             sp.finish();
-            Ok(messages)
-        })?;
-        tag_messages(&mut messages, account);
-        all_messages.extend(messages);
+            messages
+        });
+        match result {
+            Ok(mut messages) => {
+                tag_messages(&mut messages, account);
+                all_messages.extend(messages);
+                succeeded += 1;
+            }
+            Err(err) if accounts.len() > 1 && !is_user_abort(&err) => {
+                failures.push(format_account_error(account, &err));
+            }
+            Err(err) => {
+                flush_account_failures(&failures);
+                return Err(err);
+            }
+        }
+    }
+
+    if accounts.len() > 1 && succeeded == 0 {
+        report_account_failures(&failures, accounts.len())?;
     }
 
     if accounts.len() > 1 {
         sort_and_limit_messages(&mut all_messages, limit);
     }
 
-    Ok(all_messages)
+    Ok((all_messages, failures))
 }
 
 fn command_supports_all_accounts(command: &Commands) -> bool {
@@ -1268,28 +1328,32 @@ struct QuotaRow {
     limit: u64,
 }
 
+enum QuotaOutcome {
+    Supported(Vec<QuotaRow>),
+    Unsupported,
+}
+
 fn fetch_quota_rows(
     session: &mut connection::ImapSession,
     account: &config::ResolvedAccount,
-) -> Result<Vec<QuotaRow>> {
+) -> Result<QuotaOutcome> {
     if !session.has_capability("QUOTA") {
-        bail!(
-            "Account '{}': server does not support QUOTA extension (RFC 2087)",
-            account.label()
-        );
+        return Ok(QuotaOutcome::Unsupported);
     }
 
     let resources = session.quota_resources("INBOX")?;
 
-    Ok(resources
-        .into_iter()
-        .map(|resource| QuotaRow {
-            account: account.name.clone(),
-            resource: resource.name,
-            used: resource.used,
-            limit: resource.limit,
-        })
-        .collect())
+    Ok(QuotaOutcome::Supported(
+        resources
+            .into_iter()
+            .map(|resource| QuotaRow {
+                account: account.name.clone(),
+                resource: resource.name,
+                used: resource.used,
+                limit: resource.limit,
+            })
+            .collect(),
+    ))
 }
 
 fn display_quota_rows(rows: &[QuotaRow], include_account: bool) {
@@ -1355,21 +1419,66 @@ fn cmd_quota_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Resul
     let include_account =
         accounts.len() > 1 || accounts.iter().any(|account| account.name.is_some());
     let mut rows = Vec::new();
+    let mut supported_count = 0usize;
+    let mut unsupported_warnings = Vec::new();
+    let mut failures = Vec::new();
+
     for account in accounts {
-        let mut account_rows = with_account_session(account, |session| {
+        let result = with_account_session(account, |session| {
             let sp = display::spinner(&format!("Fetching quota for {}...", safe_label(account)));
-            let result = fetch_quota_rows(session, account)?;
+            let result = fetch_quota_rows(session, account);
             sp.finish();
-            Ok(result)
-        })?;
-        rows.append(&mut account_rows);
+            result
+        });
+        match result {
+            Ok(QuotaOutcome::Supported(mut account_rows)) => {
+                rows.append(&mut account_rows);
+                supported_count += 1;
+            }
+            Ok(QuotaOutcome::Unsupported) if accounts.len() > 1 => {
+                unsupported_warnings.push(format!(
+                    "Account '{}': server does not support QUOTA extension (RFC 2087)",
+                    safe_label(account)
+                ));
+            }
+            Ok(QuotaOutcome::Unsupported) => {
+                bail!(
+                    "Account '{}': server does not support QUOTA extension (RFC 2087)",
+                    account.label()
+                );
+            }
+            Err(err) if accounts.len() > 1 && !is_user_abort(&err) => {
+                failures.push(format_account_error(account, &err));
+            }
+            Err(err) => {
+                for warning in &unsupported_warnings {
+                    eprintln!("Warning: {warning}");
+                }
+                flush_account_failures(&failures);
+                return Err(err);
+            }
+        }
     }
+
+    if accounts.len() > 1 && supported_count == 0 {
+        for warning in &unsupported_warnings {
+            eprintln!("Warning: {warning}");
+        }
+        if !failures.is_empty() {
+            report_account_failures(&failures, accounts.len())?;
+        }
+        bail!("No accounts support the QUOTA extension (RFC 2087)");
+    }
+
     if json {
         println!("{}", render_quota_json(&rows)?);
     } else {
         display_quota_rows(&rows, include_account);
     }
-    Ok(())
+    for warning in &unsupported_warnings {
+        eprintln!("Warning: {warning}");
+    }
+    report_account_failures(&failures, accounts.len())
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1465,24 +1574,44 @@ fn cmd_status_accounts(accounts: &[config::ResolvedAccount], json: bool) -> Resu
     let include_account =
         accounts.len() > 1 || accounts.iter().any(|account| account.name.is_some());
     let mut rows = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
+
     for account in accounts {
-        let mut account_rows = with_account_session(account, |session| {
+        let result = with_account_session(account, |session| {
             let sp = display::spinner(&format!(
                 "Fetching folder status for {}...",
                 safe_label(account)
             ));
-            let result = fetch_status_rows(session, account)?;
+            let result = fetch_status_rows(session, account);
             sp.finish();
-            Ok(result)
-        })?;
-        rows.append(&mut account_rows);
+            result
+        });
+        match result {
+            Ok(mut account_rows) => {
+                rows.append(&mut account_rows);
+                succeeded += 1;
+            }
+            Err(err) if accounts.len() > 1 && !is_user_abort(&err) => {
+                failures.push(format_account_error(account, &err));
+            }
+            Err(err) => {
+                flush_account_failures(&failures);
+                return Err(err);
+            }
+        }
     }
+
+    if accounts.len() > 1 && succeeded == 0 {
+        return report_account_failures(&failures, accounts.len());
+    }
+
     if json {
         println!("{}", render_status_json(&rows)?);
     } else {
         display_status_rows(&rows, include_account);
     }
-    Ok(())
+    report_account_failures(&failures, accounts.len())
 }
 
 fn cmd_export(
@@ -2009,35 +2138,59 @@ fn display_count_text(rows: &[CountRow], all_folders: bool, include_account: boo
 }
 
 fn cmd_count_accounts(accounts: &[config::ResolvedAccount], args: &CountArgs) -> Result<()> {
-    let mut rows = Vec::new();
-    for account in accounts {
-        let mut account_rows = with_account_session(account, |session| {
-            let sp = display::spinner(&format!("Counting {}...", safe_label(account)));
-            let result = count_rows_for_account(session, account, args)?;
-            sp.finish();
-            Ok(result)
-        })?;
-        rows.append(&mut account_rows);
-    }
-
     let include_account =
         accounts.len() > 1 || accounts.iter().any(|account| account.name.is_some());
+    let mut rows = Vec::new();
+    let mut succeeded_accounts = Vec::new();
+    let mut failures = Vec::new();
+
+    for account in accounts {
+        let result = with_account_session(account, |session| {
+            let sp = display::spinner(&format!("Counting {}...", safe_label(account)));
+            let result = count_rows_for_account(session, account, args);
+            sp.finish();
+            result
+        });
+        match result {
+            Ok(mut account_rows) => {
+                rows.append(&mut account_rows);
+                succeeded_accounts.push(account.clone());
+            }
+            Err(err) if accounts.len() > 1 && !is_user_abort(&err) => {
+                failures.push(format_account_error(account, &err));
+            }
+            Err(err) => {
+                flush_account_failures(&failures);
+                return Err(err);
+            }
+        }
+    }
+
+    if accounts.len() > 1 && succeeded_accounts.is_empty() {
+        return report_account_failures(&failures, accounts.len());
+    }
+
     if args.json {
-        display_count_json(accounts, &rows, args.filter.all_folders, include_account);
+        display_count_json(
+            &succeeded_accounts,
+            &rows,
+            args.filter.all_folders,
+            include_account,
+        );
     } else {
         display_count_text(&rows, args.filter.all_folders, include_account);
     }
-    Ok(())
+    report_account_failures(&failures, accounts.len())
 }
 
 fn cmd_search_accounts(accounts: &[config::ResolvedAccount], args: &SearchArgs) -> Result<()> {
-    let messages = search_accounts(accounts, &args.filter, args.limit)?;
+    let (messages, failures) = search_accounts(accounts, &args.filter, args.limit)?;
     if args.json {
         display::display_messages_json(&messages);
     } else {
         display::display_messages_with_folder(&messages, args.filter.all_folders);
     }
-    Ok(())
+    report_account_failures(&failures, accounts.len())
 }
 
 /// Return `items` in first-seen `requested_uids` order, deduplicating repeats.
@@ -2107,16 +2260,19 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
     let mut messages = Vec::new();
     let mut defaults = read::DefaultFolderMap::new();
     let mut bodies = read::MessageBodyMap::new();
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
 
     for account in accounts {
-        let (mut account_messages, fetched, folder) = with_account_session(account, |session| {
+        let result = with_account_session(account, |session| {
             let mut criteria = args.filter.to_criteria(limit, &account.default_folder);
             criteria.uids = args.uid.clone();
             criteria.client_order = accounts.len() > 1;
 
             let sp = display::spinner(&format!("Searching {}...", safe_label(account)));
-            let mut account_messages = search::search(session, &mut criteria)?;
+            let search_result = search::search(session, &mut criteria);
             sp.finish();
+            let mut account_messages = search_result?;
             search::ensure_all_uids_present(&criteria.uids, &account_messages, &criteria.folder)?;
             if !args.uid.is_empty() {
                 account_messages = order_messages_by_uids(account_messages, &args.uid);
@@ -2125,18 +2281,73 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
             tag_messages(&mut account_messages, account);
 
             let sp = display::spinner(&format!("Fetching from {}...", safe_label(account)));
-            let fetched = read::fetch_message_bodies(session, &account_messages, &criteria.folder)?;
+            let fetch_result =
+                read::fetch_message_bodies(session, &account_messages, &criteria.folder);
             sp.finish();
+            let fetched = fetch_result?;
             ensure_all_uid_bodies_fetched(&criteria.uids, &fetched, &criteria.folder)?;
 
             Ok((account_messages, fetched, criteria.folder))
-        })?;
+        });
 
-        for ((folder, uid), body) in fetched {
-            bodies.insert((account.name.clone(), folder, uid), body);
+        match result {
+            Ok((mut account_messages, fetched, folder)) => {
+                for ((folder, uid), body) in fetched {
+                    bodies.insert((account.name.clone(), folder, uid), body);
+                }
+                defaults.insert(account.name.clone(), folder);
+                messages.append(&mut account_messages);
+                succeeded += 1;
+            }
+            Err(err) if accounts.len() > 1 && !is_user_abort(&err) => {
+                failures.push(format_account_error(account, &err));
+            }
+            Err(err) => {
+                flush_account_failures(&failures);
+                return Err(err);
+            }
         }
-        defaults.insert(account.name.clone(), folder);
-        messages.append(&mut account_messages);
+    }
+
+    if accounts.len() > 1 && succeeded == 0 {
+        return report_account_failures(&failures, accounts.len());
+    }
+
+    if accounts.len() > 1 && args.json {
+        messages.sort_by_key(|message| std::cmp::Reverse(message.sort_time()));
+        let mut selected: Vec<(Option<String>, String)> = Vec::new();
+        let mut failed_accounts: std::collections::HashSet<Option<String>> =
+            std::collections::HashSet::new();
+
+        for msg in &messages {
+            if limit.is_some_and(|n| selected.len() >= n) {
+                break;
+            }
+            if failed_accounts.contains(&msg.account) {
+                continue;
+            }
+            match read::render_message_json(msg, &defaults, &bodies) {
+                Ok(object_json) => selected.push((msg.account.clone(), object_json)),
+                Err(err) => {
+                    if let Some(acct) = accounts.iter().find(|a| a.name == msg.account) {
+                        failures.push(format_account_error(acct, &err));
+                    } else {
+                        let label =
+                            display::sanitize_terminal_field(msg.account.as_deref().unwrap_or(""));
+                        failures.push(format!("Account '{label}': {}", render_error(&err)));
+                    }
+                    selected.retain(|(account, _)| account != &msg.account);
+                    failed_accounts.insert(msg.account.clone());
+                    succeeded = succeeded.saturating_sub(1);
+                }
+            }
+        }
+        if succeeded == 0 {
+            return report_account_failures(&failures, accounts.len());
+        }
+        let objects: Vec<&str> = selected.iter().map(|(_, json)| json.as_str()).collect();
+        println!("[{}]", objects.join(","));
+        return report_account_failures(&failures, accounts.len());
     }
 
     if accounts.len() > 1 {
@@ -2147,15 +2358,15 @@ fn cmd_read_accounts(accounts: &[config::ResolvedAccount], args: &ReadArgs) -> R
             "{}",
             read::render_messages_json(&messages, &defaults, &bodies)?
         );
-        return Ok(());
+        return report_account_failures(&failures, accounts.len());
     }
     if messages.is_empty() {
         println!("No messages found.");
-        return Ok(());
+        return report_account_failures(&failures, accounts.len());
     }
 
     read::print_messages_with_bodies(&messages, &defaults, &bodies);
-    Ok(())
+    report_account_failures(&failures, accounts.len())
 }
 
 #[derive(Debug)]
@@ -3274,6 +3485,98 @@ mod tests {
         assert_eq!(
             render_count_json(&[], &legacy_rows, false, false),
             serde_json::json!({"folder": "INBOX", "count": 3})
+        );
+    }
+
+    #[test]
+    fn format_account_error_deduplicates_prefix_and_sanitizes_controls() {
+        let mut account = draft_account();
+        account.name = Some("a\x1b[31m1".to_string());
+
+        let already_prefixed = anyhow::anyhow!("Account 'a1': login failed\x1b[0m");
+        assert_eq!(
+            format_account_error(&account, &already_prefixed),
+            "Account 'a1': login failed"
+        );
+
+        let unwrapped = anyhow::anyhow!("mailbox missing\r\nextra");
+        assert_eq!(
+            format_account_error(&account, &unwrapped),
+            "Account 'a1': mailbox missing  extra"
+        );
+    }
+
+    #[test]
+    fn is_user_abort_matches_inquire_interrupt_and_cancel_only() {
+        let interrupted =
+            anyhow::Error::new(inquire::InquireError::OperationInterrupted).context("prompt");
+        assert!(is_user_abort(&interrupted));
+
+        let canceled =
+            anyhow::Error::new(inquire::InquireError::OperationCanceled).context("prompt");
+        assert!(is_user_abort(&canceled));
+
+        let not_tty = anyhow::Error::new(inquire::InquireError::NotTTY).context("prompt");
+        assert!(!is_user_abort(&not_tty));
+
+        let io_err = anyhow::Error::new(inquire::InquireError::IO(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof",
+        )))
+        .context("prompt");
+        assert!(!is_user_abort(&io_err));
+
+        assert!(!is_user_abort(&anyhow::anyhow!("IMAP login failed")));
+    }
+
+    #[test]
+    fn render_count_json_omits_failed_accounts_when_passed_succeeded_slice() {
+        let work = draft_account();
+        let single_rows = vec![CountRow {
+            account: Some("work".to_string()),
+            folder: Some("INBOX".to_string()),
+            count: 4,
+            new: 4,
+        }];
+        assert_eq!(
+            render_count_json(std::slice::from_ref(&work), &single_rows, false, true),
+            serde_json::json!({
+                "accounts": [{
+                    "account": "work",
+                    "folder": "INBOX",
+                    "count": 4
+                }],
+                "total": 4
+            })
+        );
+
+        let all_folder_rows = vec![
+            CountRow {
+                account: Some("work".to_string()),
+                folder: Some("INBOX".to_string()),
+                count: 4,
+                new: 4,
+            },
+            CountRow {
+                account: Some("work".to_string()),
+                folder: Some("Projects".to_string()),
+                count: 2,
+                new: 2,
+            },
+        ];
+        assert_eq!(
+            render_count_json(std::slice::from_ref(&work), &all_folder_rows, true, true),
+            serde_json::json!({
+                "accounts": [{
+                    "account": "work",
+                    "folders": [
+                        {"folder": "INBOX", "count": 4},
+                        {"folder": "Projects", "count": 2}
+                    ],
+                    "total": 6
+                }],
+                "total": 6
+            })
         );
     }
 

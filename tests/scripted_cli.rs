@@ -2982,12 +2982,68 @@ fn quota_all_accounts_and_partial_capability_failure() {
     assert!(table.contains("10.0%"), "{table}");
     assert!(table.contains("80.0%"), "{table}");
 
+    // Mixed QUOTA + non-QUOTA succeeds (exit 0), warning about the unsupported account.
     let mut q0 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
     q0.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 100 1000)\r\n".into();
     let q1 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
     let output = run_accounts(vec![q0, q1], &["quota", "--all-accounts"]);
-    assert_failure(&output, "does not support QUOTA");
-    assert!(stderr(&output).contains("a1"), "{}", stderr(&output));
+    assert_success(&output);
+    let table = stdout(&output);
+    assert!(table.contains("a0"), "{table}");
+    assert!(table.contains("10.0%"), "{table}");
+    assert!(!table.contains("a1"), "{table}");
+    let err = stderr(&output);
+    assert!(err.contains("Warning:"), "{err}");
+    assert!(err.contains("a1"), "{err}");
+    assert!(err.contains("does not support QUOTA"), "{err}");
+
+    let mut q0 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
+    q0.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 100 1000)\r\n".into();
+    let q1 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let output = run_accounts(vec![q0, q1], &["quota", "--all-accounts", "--json"]);
+    assert_success(&output);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{rows}");
+    assert_eq!(arr[0]["account"], "a0");
+    assert!(stderr(&output).contains("does not support QUOTA"));
+
+    // Mixed QUOTA + non-QUOTA + fatal login failure prints supported quota, warns + errors, exits 1.
+    let mut q0 = State::new("IMAP4rev1 QUOTA").mailbox("INBOX", &[Some(1)], &[]);
+    q0.quota = "* QUOTAROOT INBOX \"\"\r\n* QUOTA \"\" (STORAGE 100 1000)\r\n".into();
+    let q1 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let q2 = State::new("IMAP4rev1")
+        .mailbox("INBOX", &[Some(1)], &[])
+        .fail("LOGIN ", "auth rejected");
+    let output = run_accounts(vec![q0, q1, q2], &["quota", "--all-accounts"]);
+    assert_eq!(output.status.code(), Some(1));
+    let table = stdout(&output);
+    assert!(table.contains("a0"), "{table}");
+    assert!(table.contains("10.0%"), "{table}");
+    let err = stderr(&output);
+    assert!(err.contains("Warning:") && err.contains("a1"), "{err}");
+    assert!(err.contains("a2") && err.contains("auth rejected"), "{err}");
+    assert!(!err.contains("Account 'a2': Account 'a2':"), "{err}");
+
+    // All accounts lacking QUOTA fails with empty stdout and reports every account.
+    let q0 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let q1 = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let output = run_accounts(vec![q0, q1], &["quota", "--all-accounts"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("a0") && err.contains("a1"), "{err}");
+    assert!(
+        err.contains("No accounts support the QUOTA extension"),
+        "{err}"
+    );
+
+    // Single-account quota without QUOTA stays a failure with empty stdout.
+    let single = State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]);
+    let (output, _) = run(single, &["quota"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(stderr(&output).contains("does not support QUOTA"));
 }
 
 #[test]
@@ -4415,4 +4471,380 @@ fn read_repeatable_uid_aborts_when_message_vanishes_before_body_fetch() {
             server.commands
         );
     }
+}
+
+#[test]
+fn all_accounts_partial_failure_returns_healthy_results_and_exits_1() {
+    let broken = || {
+        State::new("IMAP4rev1")
+            .mailbox("INBOX", &[Some(1)], &[])
+            .fail("LOGIN ", "auth rejected")
+    };
+    let healthy = || {
+        State::new("IMAP4rev1")
+            .mailbox(
+                "INBOX",
+                &[Some(1)],
+                &[dated_message(
+                    5,
+                    "Healthy hit",
+                    "Mon, 1 Apr 2026 10:00:00 +0000",
+                )],
+            )
+            .mailbox(
+                "Work",
+                &[Some(2)],
+                &[dated_message(
+                    8,
+                    "Work hit",
+                    "Mon, 1 Apr 2026 11:00:00 +0000",
+                )],
+            )
+    };
+
+    // search --all-accounts (text & --json): login failure and missing --folder.
+    for (args, expected_err) in [
+        (vec!["search", "--all-accounts"], "auth rejected"),
+        (vec!["search", "--all-accounts", "--json"], "auth rejected"),
+        (vec!["search", "--all-accounts", "--folder", "Work"], "Work"),
+        (
+            vec!["search", "--all-accounts", "--folder", "Work", "--json"],
+            "Work",
+        ),
+    ] {
+        let a0 = if args.contains(&"--folder") {
+            State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[])
+        } else {
+            broken()
+        };
+        let output = run_accounts(vec![a0, healthy()], &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = stderr(&output);
+        assert!(
+            err.contains("a0") && err.contains(expected_err),
+            "{args:?}: {err}"
+        );
+        assert!(
+            !err.contains("Account 'a0': Account 'a0':"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("1 of 2 accounts failed"), "{args:?}: {err}");
+        if args.contains(&"--json") {
+            let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+            let arr = rows.as_array().unwrap();
+            assert_eq!(arr.len(), 1, "{args:?}: {rows}");
+            assert_eq!(arr[0]["account"], "a1");
+        } else {
+            let text = stdout(&output);
+            assert!(text.contains("hit"), "{args:?}: {text}");
+        }
+    }
+
+    // read --all-accounts (text & --json).
+    for json in [false, true] {
+        let args = if json {
+            vec!["read", "--all-accounts", "--json"]
+        } else {
+            vec!["read", "--all-accounts"]
+        };
+        let output = run_accounts(vec![broken(), healthy()], &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("a0") && err.contains("auth rejected"), "{err}");
+        assert!(!err.contains("Account 'a0': Account 'a0':"), "{err}");
+        if json {
+            let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+            let arr = rows.as_array().unwrap();
+            assert_eq!(arr.len(), 1, "{rows}");
+            assert_eq!(arr[0]["account"], "a1");
+            assert_eq!(arr[0]["subject"], "Healthy hit");
+        } else {
+            let text = stdout(&output);
+            assert!(text.contains("Healthy hit"), "{text}");
+        }
+    }
+
+    // count --all-accounts (text & --json, single-folder & --all-folders).
+    for all_folders in [false, true] {
+        for json in [false, true] {
+            let mut args = vec!["count", "--all-accounts"];
+            if all_folders {
+                args.push("--all-folders");
+            }
+            if json {
+                args.push("--json");
+            }
+            let output = run_accounts(vec![broken(), healthy()], &args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            let err = stderr(&output);
+            assert!(
+                err.contains("a0") && err.contains("auth rejected"),
+                "{args:?}: {err}"
+            );
+            if json {
+                let parsed: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+                let accounts = parsed["accounts"].as_array().unwrap();
+                assert_eq!(accounts.len(), 1, "{args:?}: {parsed}");
+                assert_eq!(accounts[0]["account"], "a1");
+                let expected_total = if all_folders { 2 } else { 1 };
+                assert_eq!(parsed["total"], expected_total, "{args:?}: {parsed}");
+            } else {
+                let text = stdout(&output);
+                assert!(
+                    text.contains("a1") && !text.contains("a0"),
+                    "{args:?}: {text}"
+                );
+            }
+        }
+    }
+
+    // status --all-accounts (text & --json).
+    for json in [false, true] {
+        let args = if json {
+            vec!["status", "--all-accounts", "--json"]
+        } else {
+            vec!["status", "--all-accounts"]
+        };
+        let output = run_accounts(vec![broken(), healthy()], &args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = stderr(&output);
+        assert!(err.contains("a0") && err.contains("auth rejected"), "{err}");
+        if json {
+            let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+            let arr = rows.as_array().unwrap();
+            assert_eq!(arr.len(), 2, "{rows}");
+            assert!(arr.iter().all(|row| row["account"] == "a1"), "{rows}");
+        } else {
+            let text = stdout(&output);
+            assert!(text.contains("a1") && text.contains("Work"), "{text}");
+            assert!(!text.contains("a0"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn all_accounts_all_failed_prints_empty_stdout_and_reports_every_account() {
+    let broken = || {
+        State::new("IMAP4rev1")
+            .mailbox("INBOX", &[Some(1)], &[])
+            .fail("LOGIN ", "auth rejected")
+    };
+    for cmd in ["search", "read", "count", "status", "quota"] {
+        for json in [false, true] {
+            let mut args = vec![cmd, "--all-accounts"];
+            if json {
+                args.push("--json");
+            }
+            let output = run_accounts(vec![broken(), broken()], &args);
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "{args:?}: stdout={}",
+                stdout(&output)
+            );
+            let err = stderr(&output);
+            assert!(err.contains("a0") && err.contains("a1"), "{args:?}: {err}");
+            assert!(err.contains("2 of 2 accounts failed"), "{args:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn read_all_accounts_json_isolates_missing_and_undecodable_bodies_per_account() {
+    let healthy = || {
+        State::new("IMAP4rev1").mailbox(
+            "INBOX",
+            &[Some(1)],
+            &[dated_message(
+                7,
+                "Healthy older",
+                "Mon, 1 Apr 2026 10:00:00 +0000",
+            )],
+        )
+    };
+    let bad_base64 = |uid: u32, date: &str| {
+        raw_message(
+            uid,
+            format!(
+                "From: sender@example.com\r\nTo: user@example.com\r\n\
+                 Subject: Corrupt body\r\nDate: {date}\r\n\
+                 Message-ID: <{uid}@example.com>\r\n\
+                 Content-Type: text/plain\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n\
+                 %%%invalid%%%\r\n"
+            )
+            .as_bytes(),
+        )
+    };
+
+    // Vanished body on a0 (newer message) must not discard healthy a1 (older message).
+    let mut vanished = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[dated_message(
+            5,
+            "Newer vanished",
+            "Mon, 1 Apr 2026 12:00:00 +0000",
+        )],
+    );
+    vanished.mailboxes[0].vanish.push((2, 5));
+    let output = run_accounts(
+        vec![vanished, healthy()],
+        &["read", "--all-accounts", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{rows}");
+    assert_eq!(arr[0]["account"], "a1");
+    assert_eq!(arr[0]["subject"], "Healthy older");
+    let err = stderr(&output);
+    assert!(
+        err.contains("Account 'a0': Could not fetch body for UID 5"),
+        "{err}"
+    );
+    assert!(err.contains("1 of 2 accounts failed"), "{err}");
+
+    // Undecodable base64 MIME body on a0 must not discard healthy a1.
+    let corrupt = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[bad_base64(5, "Mon, 1 Apr 2026 12:00:00 +0000")],
+    );
+    let output = run_accounts(
+        vec![corrupt, healthy()],
+        &["read", "--all-accounts", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{rows}");
+    assert_eq!(arr[0]["account"], "a1");
+    assert_eq!(arr[0]["subject"], "Healthy older");
+    let err = stderr(&output);
+    assert!(
+        err.contains("Account 'a0': Failed to decode body of message UID 5"),
+        "{err}"
+    );
+    assert!(err.contains("1 of 2 accounts failed"), "{err}");
+
+    // Older corrupt message excluded by default --limit 1 must not fail the run.
+    let newer_healthy = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[dated_message(
+            5,
+            "Newest healthy",
+            "Mon, 1 Apr 2026 12:00:00 +0000",
+        )],
+    );
+    let older_corrupt = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[bad_base64(9, "Mon, 1 Apr 2026 10:00:00 +0000")],
+    );
+    let output = run_accounts(
+        vec![newer_healthy, older_corrupt],
+        &["read", "--all-accounts", "--json"],
+    );
+    assert_success(&output);
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{rows}");
+    assert_eq!(arr[0]["account"], "a0");
+    assert_eq!(arr[0]["subject"], "Newest healthy");
+
+    // Unselected 3rd-newest corrupt message on a0 must not fail --limit 2 or drop a0's healthy message.
+    let a0_mixed = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[
+            dated_message(5, "First healthy", "Mon, 1 Apr 2026 12:00:00 +0000"),
+            bad_base64(4, "Mon, 1 Apr 2026 09:00:00 +0000"),
+        ],
+    );
+    let a1_second = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[dated_message(
+            7,
+            "Second healthy",
+            "Mon, 1 Apr 2026 11:00:00 +0000",
+        )],
+    );
+    let output = run_accounts(
+        vec![a0_mixed, a1_second],
+        &["read", "--all-accounts", "--limit", "2", "--json"],
+    );
+    assert_success(&output);
+    assert!(output.stderr.is_empty(), "{}", stderr(&output));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{rows}");
+    assert_eq!(arr[0]["account"], "a0");
+    assert_eq!(arr[0]["uid"], 5);
+    assert_eq!(arr[1]["account"], "a1");
+    assert_eq!(arr[1]["uid"], 7);
+
+    // Selected 2nd corrupt message on a0 drops a0's earlier valid message and backfills from a1.
+    let a0_second_corrupt = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[
+            dated_message(5, "First valid", "Mon, 1 Apr 2026 12:00:00 +0000"),
+            bad_base64(4, "Mon, 1 Apr 2026 11:00:00 +0000"),
+        ],
+    );
+    let a1_third = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[dated_message(
+            7,
+            "Third healthy",
+            "Mon, 1 Apr 2026 10:00:00 +0000",
+        )],
+    );
+    let output = run_accounts(
+        vec![a0_second_corrupt, a1_third],
+        &["read", "--all-accounts", "--limit", "2", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let arr = rows.as_array().unwrap();
+    assert_eq!(arr.len(), 1, "{rows}");
+    assert_eq!(arr[0]["account"], "a1");
+    assert_eq!(arr[0]["uid"], 7);
+    let err = stderr(&output);
+    assert!(
+        err.contains("Account 'a0': Failed to decode body of message UID 4"),
+        "{err}"
+    );
+    assert!(err.contains("1 of 2 accounts failed"), "{err}");
+
+    // Both accounts with failing bodies emit empty stdout and report every account.
+    let corrupt0 = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[bad_base64(5, "Mon, 1 Apr 2026 12:00:00 +0000")],
+    );
+    let mut vanished1 = State::new("IMAP4rev1").mailbox(
+        "INBOX",
+        &[Some(1)],
+        &[dated_message(
+            8,
+            "Vanished too",
+            "Mon, 1 Apr 2026 11:00:00 +0000",
+        )],
+    );
+    vanished1.mailboxes[0].vanish.push((2, 8));
+    let output = run_accounts(
+        vec![corrupt0, vanished1],
+        &["read", "--all-accounts", "--json"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.contains("a0") && err.contains("a1"), "{err}");
+    assert!(err.contains("2 of 2 accounts failed"), "{err}");
 }

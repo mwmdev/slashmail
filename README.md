@@ -155,6 +155,8 @@ When `[[accounts]]` is configured, slashmail uses `default_account` by default, 
 
 `--all-accounts` is supported for `search`, `read` (without `--uid`), `count`, `status`, and `quota`. Mutating commands (`delete`, `move`, `mark`), `export`, drafts, replies, and received-attachment inspection require a single account.
 
+With multiple accounts, `--all-accounts` continues past per-account errors (such as connection/authentication failures or a missing `--folder`), prints results from healthy accounts using the normal text or `--json` formats (omitting failed accounts from `count --json` rather than emitting `count: 0`), reports each failed account to stderr, and exits `1`. If every account fails, stdout is empty. On `quota --all-accounts`, an account whose server lacks RFC 2087 `QUOTA` is warned on stderr and skipped (exiting `0` when at least one account supports `QUOTA` and no other account fails, or `1` with empty stdout when none do).
+
 Use `--config <PATH>` to specify an alternative config file location, or `--no-config` to ignore the default config file and rely solely on CLI options and environment variables.
 
 Each `[[accounts]]` entry requires `name`, `host`, and `user` (`port`, `tls`, `pass_env`, `sender`, `drafts_folder`, `draft_format`, `trash_folder`, and `default_folder` are optional). Top-level connection fields (`host`, `port`, `tls`, `user`) cannot coexist with `[[accounts]]`.
@@ -567,7 +569,7 @@ Other IMAP4rev1 servers should work. `delete` and `move` need `MOVE` or `UIDPLUS
 ## Exit codes
 
 - `0` — Success
-- `1` — Error (connection failure, invalid credentials, refused operation, etc.)
+- `1` — Error (connection failure, invalid credentials, refused operation, partial failure across `--all-accounts`, etc.)
 - `2` — Invalid command-line usage (invalid flags, unsupported `--all-accounts`, invalid `--since`/`--before`/`--larger`/`--smaller`, malformed `--message-id`/`--thread`, empty text filters, or invalid folder names — validated before loading config or connecting)
 
 All errors print to stderr. Combine `--yes` with cron or scripts for unattended operation.
