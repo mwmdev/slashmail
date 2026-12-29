@@ -18,9 +18,43 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub const DEFAULT_IO_TIMEOUT_SECS: u64 = 30;
+const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS);
+const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(DEFAULT_IO_TIMEOUT_SECS);
 const LITERAL_MINUS_MAX: usize = 4096;
+
+/// TCP connect and per-operation socket I/O deadlines for an IMAP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImapTimeouts {
+    pub connect: Duration,
+    pub io: Duration,
+}
+
+impl Default for ImapTimeouts {
+    fn default() -> Self {
+        Self {
+            connect: IMAP_CONNECT_TIMEOUT,
+            io: IMAP_IO_TIMEOUT,
+        }
+    }
+}
+
+impl ImapTimeouts {
+    pub fn uniform(timeout: Duration) -> Self {
+        Self {
+            connect: timeout,
+            io: timeout,
+        }
+    }
+
+    pub fn from_secs_option(timeout_secs: Option<u64>) -> Self {
+        timeout_secs
+            .map(Duration::from_secs)
+            .map(Self::uniform)
+            .unwrap_or_default()
+    }
+}
 
 /// `(uid, raw_header_bytes)` returned by [`VerifiedReadMailbox::fetch_message_id_headers`].
 pub type MessageIdHeader = (u32, Vec<u8>);
@@ -1396,6 +1430,20 @@ pub fn ensure_secure_transport(host: &str, tls: bool) -> Result<()> {
 }
 
 pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Result<ImapSession> {
+    connect_with_timeouts(host, port, tls, user, pass, ImapTimeouts::default())
+}
+
+pub fn connect_with_timeouts(
+    host: &str,
+    port: u16,
+    tls: bool,
+    user: &str,
+    pass: &str,
+    timeouts: ImapTimeouts,
+) -> Result<ImapSession> {
+    if timeouts.connect.is_zero() || timeouts.io.is_zero() {
+        bail!("IMAP timeouts must be greater than 0 seconds");
+    }
     ensure_secure_transport(host, tls)?;
 
     let (mut session, greeting) = if tls {
@@ -1405,7 +1453,7 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
             .danger_accept_invalid_hostnames(false)
             .build()
             .context("Failed to create TLS connector")?;
-        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT, false)
+        let tcp = connect_tcp(host, port, timeouts.connect, timeouts.io, false)
             .with_context(|| format!("Failed to connect to {host}:{port}"))?;
         let tls = tls_connector
             .connect(host, tcp)
@@ -1421,7 +1469,7 @@ pub fn connect(host: &str, port: u16, tls: bool, user: &str, pass: &str) -> Resu
             .context("IMAP login failed")?;
         (Inner::Tls(s, transport), greeting)
     } else {
-        let tcp = connect_tcp(host, port, IMAP_CONNECT_TIMEOUT, IMAP_IO_TIMEOUT, true)
+        let tcp = connect_tcp(host, port, timeouts.connect, timeouts.io, true)
             .with_context(|| format!("Failed to connect to {host}:{port}"))?;
         let transport = SharedTransport::new(tcp);
         let mut client = imap::Client::new(transport.clone());
@@ -1834,6 +1882,73 @@ mod tests {
         assert_eq!(stream.write_timeout().unwrap(), Some(io_timeout));
         drop(stream);
         accepting.join().unwrap();
+    }
+
+    #[test]
+    fn connect_with_timeouts_rejects_zero_duration() {
+        let err = connect_with_timeouts(
+            "127.0.0.1",
+            1143,
+            false,
+            "u",
+            "p",
+            ImapTimeouts {
+                connect: Duration::ZERO,
+                io: Duration::from_secs(1),
+            },
+        )
+        .err()
+        .expect("zero connect timeout should fail");
+        assert!(err.to_string().contains("greater than 0"), "{err}");
+
+        let err = connect_with_timeouts(
+            "127.0.0.1",
+            1143,
+            false,
+            "u",
+            "p",
+            ImapTimeouts {
+                connect: Duration::from_secs(1),
+                io: Duration::ZERO,
+            },
+        )
+        .err()
+        .expect("zero io timeout should fail");
+        assert!(err.to_string().contains("greater than 0"), "{err}");
+    }
+
+    #[test]
+    fn connect_with_timeouts_enforces_short_io_deadline_on_stalled_greeting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = rx.recv();
+        });
+
+        let started = Instant::now();
+        let result = connect_with_timeouts(
+            "127.0.0.1",
+            port,
+            false,
+            "u",
+            "p",
+            ImapTimeouts::uniform(Duration::from_millis(150)),
+        );
+        let elapsed = started.elapsed();
+        drop(tx);
+        server.join().unwrap();
+
+        let err = result.err().expect("stalled greeting should time out");
+        assert!(
+            format!("{err:#}").contains("greeting"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected prompt timeout, took {elapsed:?}"
+        );
     }
 
     #[test]

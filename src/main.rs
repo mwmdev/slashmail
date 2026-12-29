@@ -40,6 +40,16 @@ struct Cli {
     )]
     user: Option<String>,
 
+    /// IMAP connect and I/O timeout in seconds [default: 10s connect, 30s I/O]
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..=config::MAX_TIMEOUT_SECS),
+        global = true,
+        help_heading = "Connection Options"
+    )]
+    timeout: Option<u64>,
+
     /// Path to config file
     #[arg(
         long,
@@ -864,12 +874,13 @@ struct DraftSessionFactory<'a> {
 
 impl DraftSessionFactory<'_> {
     fn connect(&self) -> Result<connection::ImapSession> {
-        connection::connect(
+        connection::connect_with_timeouts(
             &self.account.host,
             self.account.port,
             self.account.tls,
             &self.account.user,
             self.credential.expose(),
+            connection::ImapTimeouts::from_secs_option(self.account.timeout_secs),
         )
         .map_err(|_| anyhow::anyhow!("Failed to connect or authenticate the draft account"))
     }
@@ -1174,12 +1185,13 @@ where
     let mut pass = get_password_for_account(account)?;
 
     let sp = display::spinner(&format!("Connecting to {}...", safe_label(account)));
-    let session_result = connection::connect(
+    let session_result = connection::connect_with_timeouts(
         &account.host,
         account.port,
         account.tls,
         &account.user,
         &pass,
+        connection::ImapTimeouts::from_secs_option(account.timeout_secs),
     )
     .with_context(|| format!("Account '{}'", safe_label(account)));
     sp.finish();
@@ -2516,6 +2528,7 @@ fn run() -> Result<()> {
         tls: if tls_explicit { Some(cli.tls) } else { None },
         user: cli.user.clone(),
         user_explicit,
+        timeout: cli.timeout,
     };
     let accounts = cfg.resolve_accounts(selector, &overrides)?;
 
@@ -2609,6 +2622,7 @@ mod tests {
             tls: true,
             user: "login".to_string(),
             pass_env: Some("WORK_PASS".to_string()),
+            timeout_secs: None,
             sender: Some("Me <me@example.com>".to_string()),
             drafts_folder: None,
             draft_format: draft::BodyFormat::Plain,
@@ -3527,6 +3541,18 @@ mod tests {
         assert!(!is_user_abort(&io_err));
 
         assert!(!is_user_abort(&anyhow::anyhow!("IMAP login failed")));
+    }
+
+    #[test]
+    fn timeout_flag_parses_globally_and_rejects_out_of_range() {
+        let cli = Cli::try_parse_from(["slashmail", "--timeout", "1", "status"]).unwrap();
+        assert_eq!(cli.timeout, Some(1));
+
+        let cli = Cli::try_parse_from(["slashmail", "search", "--timeout", "120"]).unwrap();
+        assert_eq!(cli.timeout, Some(120));
+
+        assert!(Cli::try_parse_from(["slashmail", "--timeout", "0", "status"]).is_err());
+        assert!(Cli::try_parse_from(["slashmail", "--timeout", "86401", "status"]).is_err());
     }
 
     #[test]

@@ -4848,3 +4848,132 @@ fn read_all_accounts_json_isolates_missing_and_undecodable_bodies_per_account() 
     assert!(err.contains("a0") && err.contains("a1"), "{err}");
     assert!(err.contains("2 of 2 accounts failed"), "{err}");
 }
+
+#[test]
+fn timeout_flag_and_config_abort_stalled_imap_server_promptly() {
+    let start_stalled = |expected_accepts: usize| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+            let mut streams = Vec::with_capacity(expected_accepts);
+            while !stop_thread.load(std::sync::atomic::Ordering::Relaxed)
+                && std::time::Instant::now() < deadline
+            {
+                if streams.len() < expected_accepts {
+                    match listener.accept() {
+                        Ok((stream, _)) => streams.push(stream),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            streams.len()
+        });
+        (port, stop, handle)
+    };
+
+    // Case 1: CLI --timeout 1 on legacy --no-config aborts stalled greeting promptly.
+    let (stalled_port, stop, handle) = start_stalled(1);
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .args([
+            "--no-config",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &stalled_port.to_string(),
+            "--user",
+            "user@example.com",
+            "--timeout",
+            "1",
+            "status",
+        ])
+        .env("SLASHMAIL_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let accepted = handle.join().unwrap();
+    assert_eq!(accepted, 1);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "expected prompt timeout, took {elapsed:?}"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.to_ascii_lowercase().contains("greeting")
+            || err.to_ascii_lowercase().contains("timed out"),
+        "{err}"
+    );
+
+    // Case 2: Config timeout = 1 on --all-accounts with stalled a0 and healthy a1.
+    let (stalled_port, stop, handle) = start_stalled(1);
+    let healthy = Server::start(State::new("IMAP4rev1").mailbox("INBOX", &[Some(1)], &[]));
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "timeout = 1\n\n\
+             [[accounts]]\nname = \"a0\"\nhost = \"127.0.0.1\"\nport = {stalled_port}\n\
+             user = \"user@example.com\"\npass_env = \"SCRIPTED_PASS\"\n\n\
+             [[accounts]]\nname = \"a1\"\nhost = \"127.0.0.1\"\nport = {}\n\
+             user = \"user@example.com\"\npass_env = \"SCRIPTED_PASS\"\n",
+            healthy.port
+        ),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&config_path)
+        .args(["status", "--all-accounts"])
+        .env("SCRIPTED_PASS", "secret")
+        .env_remove("SLASHMAIL_USER")
+        .env_remove("SLASHMAIL_PASS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let accepted = handle.join().unwrap();
+    healthy.finish();
+    assert_eq!(accepted, 1);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "expected prompt timeout, took {elapsed:?}"
+    );
+    assert!(stdout(&output).contains("a1"), "{}", stdout(&output));
+    let err = stderr(&output);
+    assert!(
+        err.contains("a0")
+            && (err.to_ascii_lowercase().contains("greeting")
+                || err.to_ascii_lowercase().contains("timed out")),
+        "{err}"
+    );
+    assert!(err.contains("1 of 2 accounts failed"), "{err}");
+
+    // Case 3: Out-of-range --timeout values fail at parse time (exit 2) before connecting.
+    for bad in ["0", "86401"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_slashmail"))
+            .args(["--no-config", "--timeout", bad, "status"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "--timeout {bad}");
+    }
+}

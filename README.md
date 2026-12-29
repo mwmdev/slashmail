@@ -75,6 +75,7 @@ Commands:
     --port <PORT>      IMAP port [default: 1143 plain, 993 TLS]
     --tls              Use TLS (required for every non-loopback IMAP host)
 -u, --user <USER>      IMAP username (or SLASHMAIL_USER env)
+    --timeout <SECONDS> IMAP connect and I/O timeout in seconds [default: 10s connect, 30s I/O]
     --config <PATH>    Path to config file
     --no-config        Ignore the default config file
     --account <NAME>   Named account from config to use
@@ -159,9 +160,9 @@ With multiple accounts, `--all-accounts` continues past per-account errors (such
 
 Use `--config <PATH>` to specify an alternative config file location, or `--no-config` to ignore the default config file and rely solely on CLI options and environment variables.
 
-Each `[[accounts]]` entry requires `name`, `host`, and `user` (`port`, `tls`, `pass_env`, `sender`, `drafts_folder`, `draft_format`, `trash_folder`, and `default_folder` are optional). Top-level connection fields (`host`, `port`, `tls`, `user`) cannot coexist with `[[accounts]]`.
+Each `[[accounts]]` entry requires `name`, `host`, and `user` (`port`, `tls`, `pass_env`, `timeout`, `sender`, `drafts_folder`, `draft_format`, `trash_folder`, and `default_folder` are optional). Top-level connection fields (`host`, `port`, `tls`, `user`) cannot coexist with `[[accounts]]`.
 
-`sender`, `drafts_folder`, `draft_format`, `trash_folder` (default `"Trash"`), and `default_folder` (default `"INBOX"`) are optional at both the top level and inside an `[[accounts]]` entry. An account value takes precedence over the top-level value. Draft composition falls back to `user` only when it is a valid email mailbox; configure `sender` when the IMAP login is not an email address. `draft_format` (`"plain"` or `"html"`, default `"plain"`) sets the body format for `draft` and `reply`, and `--html` or `--plain` overrides both.
+`sender`, `timeout` (seconds, `1..=86400`; default `10`s connect and `30`s I/O), `drafts_folder`, `draft_format`, `trash_folder` (default `"Trash"`), and `default_folder` (default `"INBOX"`) are optional at both the top level and inside an `[[accounts]]` entry. An account value takes precedence over the top-level value, and `--timeout` overrides both (including with `--account` and `--all-accounts`). Draft composition falls back to `user` only when it is a valid email mailbox; configure `sender` when the IMAP login is not an email address. `draft_format` (`"plain"` or `"html"`, default `"plain"`) sets the body format for `draft` and `reply`, and `--html` or `--plain` overrides both.
 
 The draft destination is resolved in this order: command `--drafts-folder`, the selected account's resolved `drafts_folder` (account value, then top-level value), then exactly one selectable server mailbox marked `\Drafts`. Slashmail fails without saving if the chosen override is invalid or server discovery finds zero or multiple valid Drafts mailboxes.
 

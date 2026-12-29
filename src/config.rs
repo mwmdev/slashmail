@@ -3,6 +3,9 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Maximum allowed IMAP timeout in seconds (24 hours).
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -10,6 +13,7 @@ pub struct Config {
     pub port: Option<u16>,
     pub tls: Option<bool>,
     pub user: Option<String>,
+    pub timeout: Option<u64>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
     pub draft_format: Option<crate::model::BodyFormat>,
@@ -29,6 +33,7 @@ pub struct AccountConfig {
     pub tls: Option<bool>,
     pub user: Option<String>,
     pub pass_env: Option<String>,
+    pub timeout: Option<u64>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
     pub draft_format: Option<crate::model::BodyFormat>,
@@ -44,6 +49,7 @@ pub struct ResolvedAccount {
     pub tls: bool,
     pub user: String,
     pub pass_env: Option<String>,
+    pub timeout_secs: Option<u64>,
     pub sender: Option<String>,
     pub drafts_folder: Option<String>,
     pub draft_format: crate::model::BodyFormat,
@@ -71,6 +77,7 @@ pub struct ConnectionOverrides {
     pub tls: Option<bool>,
     pub user: Option<String>,
     pub user_explicit: bool,
+    pub timeout: Option<u64>,
 }
 
 impl Config {
@@ -105,6 +112,9 @@ impl Config {
         overrides: &ConnectionOverrides,
     ) -> Result<Vec<ResolvedAccount>> {
         self.validate_accounts()?;
+        if let Some(secs) = overrides.timeout {
+            validate_timeout(secs, "Invalid '--timeout'")?;
+        }
 
         match selector {
             AccountSelector::All => {
@@ -114,7 +124,7 @@ impl Config {
                 }
                 self.accounts
                     .iter()
-                    .map(|account| self.resolve_named_account(account))
+                    .map(|account| self.resolve_named_account(account, overrides.timeout))
                     .collect()
             }
             AccountSelector::Named(name) => {
@@ -124,7 +134,7 @@ impl Config {
                     .iter()
                     .find(|account| account.name == name)
                     .ok_or_else(|| anyhow::anyhow!("No account named '{name}' in config"))?;
-                Ok(vec![self.resolve_named_account(account)?])
+                Ok(vec![self.resolve_named_account(account, overrides.timeout)?])
             }
             AccountSelector::Default => {
                 if self.accounts.is_empty() {
@@ -143,13 +153,16 @@ impl Config {
                     } else {
                         &self.accounts[0]
                     };
-                    Ok(vec![self.resolve_named_account(account)?])
+                    Ok(vec![self.resolve_named_account(account, overrides.timeout)?])
                 }
             }
         }
     }
 
     fn validate_accounts(&self) -> Result<()> {
+        if let Some(secs) = self.timeout {
+            validate_timeout(secs, "Invalid top-level 'timeout'")?;
+        }
         if !self.accounts.is_empty()
             && (self.host.is_some()
                 || self.port.is_some()
@@ -163,6 +176,12 @@ impl Config {
 
         let mut names = HashSet::new();
         for account in &self.accounts {
+            if let Some(secs) = account.timeout {
+                validate_timeout(
+                    secs,
+                    &format!("Account '{}' has invalid 'timeout'", account.name),
+                )?;
+            }
             if account.name.is_empty() {
                 anyhow::bail!("Account name cannot be empty");
             }
@@ -230,7 +249,11 @@ impl Config {
         Ok(())
     }
 
-    fn resolve_named_account(&self, account: &AccountConfig) -> Result<ResolvedAccount> {
+    fn resolve_named_account(
+        &self,
+        account: &AccountConfig,
+        cli_timeout: Option<u64>,
+    ) -> Result<ResolvedAccount> {
         let tls = account.tls.unwrap_or(false);
         let port = account.port.unwrap_or(if tls { 993 } else { 1143 });
         let host = account.host.clone().ok_or_else(|| {
@@ -253,6 +276,7 @@ impl Config {
             tls,
             user,
             pass_env: account.pass_env.clone(),
+            timeout_secs: cli_timeout.or(account.timeout).or(self.timeout),
             sender: account.sender.clone().or_else(|| self.sender.clone()),
             drafts_folder: account
                 .drafts_folder
@@ -307,6 +331,7 @@ impl Config {
             tls,
             user,
             pass_env: None,
+            timeout_secs: overrides.timeout.or(self.timeout),
             sender: self.sender.clone(),
             drafts_folder: self.drafts_folder.clone(),
             draft_format: self.draft_format.unwrap_or_default(),
@@ -320,6 +345,13 @@ impl Config {
                 .unwrap_or_else(|| "INBOX".to_string()),
         })
     }
+}
+
+fn validate_timeout(secs: u64, context: &str) -> Result<()> {
+    if secs == 0 || secs > MAX_TIMEOUT_SECS {
+        anyhow::bail!("{context} must be between 1 and {MAX_TIMEOUT_SECS} seconds (got {secs})");
+    }
+    Ok(())
 }
 
 fn is_valid_account_name(name: &str) -> bool {
@@ -604,6 +636,7 @@ mod tests {
             tls: Some(true),
             user: Some("me@test".into()),
             user_explicit: true,
+            timeout: None,
         };
         let accounts = config
             .resolve_accounts(AccountSelector::Default, &overrides)
@@ -617,6 +650,7 @@ mod tests {
                 tls: true,
                 user: "me@test".into(),
                 pass_env: None,
+                timeout_secs: None,
                 sender: None,
                 drafts_folder: None,
                 draft_format: crate::model::BodyFormat::Plain,
@@ -755,5 +789,90 @@ mod tests {
             .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
             .unwrap_err();
         assert!(err.to_string().contains("pass_env"));
+    }
+
+    #[test]
+    fn timeout_precedence_cli_then_account_then_top_level_and_allowed_with_named_accounts() {
+        let toml = r#"
+            timeout = 45
+
+            [[accounts]]
+            name = "default_timeout"
+            host = "imap.a.test"
+            user = "a@test"
+
+            [[accounts]]
+            name = "custom_timeout"
+            host = "imap.b.test"
+            user = "b@test"
+            timeout = 120
+        "#;
+        let config: Config = toml::from_str(toml).unwrap();
+        let resolved = config
+            .resolve_accounts(AccountSelector::All, &ConnectionOverrides::default())
+            .unwrap();
+        assert_eq!(resolved[0].timeout_secs, Some(45));
+        assert_eq!(resolved[1].timeout_secs, Some(120));
+
+        let cli_override = ConnectionOverrides {
+            timeout: Some(5),
+            ..ConnectionOverrides::default()
+        };
+        let resolved = config
+            .resolve_accounts(AccountSelector::All, &cli_override)
+            .unwrap();
+        assert_eq!(resolved[0].timeout_secs, Some(5));
+        assert_eq!(resolved[1].timeout_secs, Some(5));
+
+        let named = config
+            .resolve_accounts(AccountSelector::Named("custom_timeout"), &cli_override)
+            .unwrap();
+        assert_eq!(named[0].timeout_secs, Some(5));
+
+        let bare: Config = toml::from_str("user = \"alice\"").unwrap();
+        let resolved = bare
+            .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+            .unwrap();
+        assert_eq!(resolved[0].timeout_secs, None);
+    }
+
+    #[test]
+    fn invalid_timeout_values_are_rejected() {
+        for bad in [0, MAX_TIMEOUT_SECS + 1] {
+            let top: Config =
+                toml::from_str(&format!("timeout = {bad}\nuser = \"alice\"")).unwrap();
+            let err = top
+                .resolve_accounts(AccountSelector::Default, &ConnectionOverrides::default())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid top-level 'timeout'"),
+                "{bad}: {err}"
+            );
+
+            let acct: Config = toml::from_str(&format!(
+                "[[accounts]]\nname = \"work\"\nhost = \"imap.work.test\"\nuser = \"a@work.test\"\ntimeout = {bad}\n"
+            ))
+            .unwrap();
+            let err = acct
+                .resolve_accounts(AccountSelector::All, &ConnectionOverrides::default())
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid 'timeout'"),
+                "{bad}: {err}"
+            );
+
+            let bare: Config = toml::from_str("user = \"alice\"").unwrap();
+            let overrides = ConnectionOverrides {
+                timeout: Some(bad),
+                ..ConnectionOverrides::default()
+            };
+            let err = bare
+                .resolve_accounts(AccountSelector::Default, &overrides)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid '--timeout'"),
+                "{bad}: {err}"
+            );
+        }
     }
 }
