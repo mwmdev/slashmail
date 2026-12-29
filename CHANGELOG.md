@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-29
+
 ### Added
 
 - Folder creation via `slashmail folder create <NAME>` (with `--if-not-exists`, `--dry-run`, and `--json`, single-account only) and `slashmail move --dest <FOLDER> --create-dest` (adds optional `"created_destination": true` to `MoveReceipt` only when created; skips creation on `--dry-run`, `0` matches, missing `--uid`, declined prompts, and existing `\Noselect` containers; encodes non-ASCII names and unescaped `&` to RFC 3501 modified UTF-7 unless RFC 6855 `UTF8=ACCEPT` is enabled, and re-lists mailboxes to verify a selectable `ListedMailbox` before moving)
@@ -251,7 +253,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Plaintext connection warning for non-loopback hosts
 - Passwords securely zeroed from memory after login
 
-[Unreleased]: https://github.com/mwmdev/slashmail/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/mwmdev/slashmail/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/mwmdev/slashmail/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/mwmdev/slashmail/compare/v0.8.2...v0.9.0
 [0.8.2]: https://github.com/mwmdev/slashmail/compare/v0.8.1...v0.8.2
 [0.8.1]: https://github.com/mwmdev/slashmail/compare/v0.8.0...v0.8.1
