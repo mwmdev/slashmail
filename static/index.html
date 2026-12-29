@@ -32,7 +32,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "slashmail",
-    "softwareVersion": "0.9.0",
+    "softwareVersion": "0.10.0",
     "description": "Free, open-source command-line email client for IMAP. Search, read, draft, and clean up email from your terminal or your AI agent. It never sends mail.",
     "url": "https://www.slashmail.io/",
     "applicationCategory": "DeveloperApplication",
@@ -48,7 +48,7 @@
   <link rel="preload" href="fonts/instrument-sans-latin-wdth-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-mono-400-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/ibm-plex-mono-500-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=0.9.0-1">
+  <link rel="stylesheet" href="styles.css?v=0.10.0-1">
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -211,9 +211,9 @@
           <pre class="copy-block"><code>cargo install slashmail</code></pre>
           <p>Or download a binary:</p>
           <dl class="config-paths download-links">
-            <div><dt>Linux</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.9.0/slashmail-linux-x86_64.tar.gz">x86_64</a> <a href="https://github.com/mwmdev/slashmail/releases/download/v0.9.0/slashmail-linux-aarch64.tar.gz">ARM64</a></dd></div>
-            <div><dt>Mac</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.9.0/slashmail-macos-aarch64.tar.gz">Apple silicon</a> <a href="https://github.com/mwmdev/slashmail/releases/download/v0.9.0/slashmail-macos-x86_64.tar.gz">Intel</a></dd></div>
-            <div><dt>Win</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.9.0/slashmail-windows-x86_64.zip">x86_64</a></dd></div>
+            <div><dt>Linux</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.10.0/slashmail-linux-x86_64.tar.gz">x86_64</a> <a href="https://github.com/mwmdev/slashmail/releases/download/v0.10.0/slashmail-linux-aarch64.tar.gz">ARM64</a></dd></div>
+            <div><dt>Mac</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.10.0/slashmail-macos-aarch64.tar.gz">Apple silicon</a> <a href="https://github.com/mwmdev/slashmail/releases/download/v0.10.0/slashmail-macos-x86_64.tar.gz">Intel</a></dd></div>
+            <div><dt>Win</dt><dd><a href="https://github.com/mwmdev/slashmail/releases/download/v0.10.0/slashmail-windows-x86_64.zip">x86_64</a></dd></div>
           </dl>
         </li>
         <li class="setup-step">
@@ -492,7 +492,7 @@ Updated 2 message(s).</pre>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 6 6v4"/></svg><code>reply</code></span>
-          <p>Build a threaded reply-all draft from one message UID.</p>
+          <p>Build a threaded reply-all or sender-only draft from one message UID.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11.5-8.5 8.5a5 5 0 0 1-7-7L13 4.5a3.5 3.5 0 0 1 5 5L9.5 18a2 2 0 0 1-3-3L14 7.5"/></svg><code>attachments</code></span>
@@ -500,27 +500,27 @@ Updated 2 message(s).</pre>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14ZM20 20l-4-4"/></svg><code>search</code></span>
-          <p>Find messages by sender, recipient, text, date, size, or state.</p>
+          <p>Find messages by sender, recipient, thread, text, date, size, or state.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12ZM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z"/></svg><code>read</code></span>
-          <p>Display matching messages, or one exact message by UID, in the terminal or as JSON.</p>
+          <p>Display matching messages, or exact messages by UID, in the terminal or as JSON.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><code>delete</code></span>
-          <p>Move filtered messages to Trash, with a dry-run mode first.</p>
+          <p>Move filtered or UID-selected messages to Trash, with dry-run and JSON receipts.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6ZM9 13h7M13 10l3 3-3 3"/></svg><code>move</code></span>
-          <p>Move filtered messages into another mailbox folder.</p>
+          <p>Move filtered or UID-selected messages into another folder, creating it on demand.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><code>export</code></span>
-          <p>Save matching messages locally as portable <span class="inline-code">.eml</span> files.</p>
+          <p>Save matching or UID-selected messages locally as portable <span class="inline-code">.eml</span> files.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4M5 4h12l-2.5 4L17 12H5"/></svg><code>mark</code></span>
-          <p>Set read, unread, flagged, or unflagged state in bulk.</p>
+          <p>Set read, unread, flagged, or unflagged state in bulk or by UID.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h14M5 15h14M10 4 8 20M16 4l-2 16"/></svg><code>count</code></span>
@@ -533,6 +533,10 @@ Updated 2 message(s).</pre>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V10M12 20V4M19 20v-7"/></svg><code>status</code></span>
           <p>See message and unread totals for every folder.</p>
+        </article>
+        <article>
+          <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6ZM12 11v6M9 14h6"/></svg><code>folder</code></span>
+          <p>Create IMAP mailbox folders directly with <span class="inline-code">folder create</span>.</p>
         </article>
         <article>
           <span class="cmd-name"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 5 5-5 5M12 18h8"/></svg><code>completions</code></span>
@@ -597,7 +601,7 @@ Updated 2 message(s).</pre>
   </main>
 
   <footer class="site-footer">
-    <span>slashmail <a href="https://github.com/mwmdev/slashmail/releases/tag/v0.9.0" target="_blank" rel="noreferrer">v0.9.0</a> · Last updated 4 December 2026</span>
+    <span>slashmail <a href="https://github.com/mwmdev/slashmail/releases/tag/v0.10.0" target="_blank" rel="noreferrer">v0.10.0</a> · Last updated 29 December 2026</span>
     <nav aria-label="Footer navigation">
       <a href="https://github.com/mwmdev/slashmail/issues" target="_blank" rel="noreferrer">Report an issue</a>
       <a class="footer-github" href="https://github.com/mwmdev/slashmail" target="_blank" rel="noreferrer" aria-label="Slashmail on GitHub">
@@ -610,7 +614,7 @@ Updated 2 message(s).</pre>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
   </a>
 
-  <script src="site.js?v=0.9.0-1" defer></script>
-  <script src="home.js?v=0.9.0-1" defer></script>
+  <script src="site.js?v=0.10.0-1" defer></script>
+  <script src="home.js?v=0.10.0-1" defer></script>
 </body>
 </html>
